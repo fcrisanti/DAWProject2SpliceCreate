@@ -164,7 +164,7 @@ class ExporterApp:
         self.template_button.pack(side="left", padx=(8, 0))
         ttk.Label(
             outer,
-            text="The template is read-only. Installed VST3 instruments and audio effects with embedded presets are transferred directly without needing to pre-load them in the template. VST2 plugins and secondary classes in multi-class VST3 bundles are not restored.",
+            text="The template is read-only. Installed VST3 instruments and audio effects with embedded presets are transferred directly without needing to pre-load them in the template. VST2 plugins with a matching installed VST3 counterpart are migrated best-effort.",
             wraplength=760,
         ).pack(anchor="w", pady=(0, 10))
 

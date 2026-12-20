@@ -822,6 +822,144 @@ class BatchPlanningTests(unittest.TestCase):
         self.assertEqual(len(repro1_track["channel"]["devices"]), 1)
         self.assertEqual(repro1_track["channel"]["devices"][0]["deviceName"], "Repro-1")
 
+    def test_migrates_vst2_plugins_to_matching_installed_vst3_counterparts(self):
+        def make_fbch(fx_id_4cc: bytes, payload: bytes) -> bytes:
+            body = (
+                b"FBCh"
+                + struct.pack(">I", 2)
+                + fx_id_4cc
+                + struct.pack(">II", 1, 1)
+                + b"\x00" * 128
+                + struct.pack(">I", len(payload))
+                + payload
+            )
+            return b"CcnK" + struct.pack(">I", len(body)) + body
+
+        serum_payload = zlib.compress(b"serum vst2 state" * 20)
+        serum_fxb = make_fbch(b"XfsX", serum_payload)
+        soothe_payload = b'VC2!\x10\x00\x00\x00<SOOTHESETTINGS/>\x00'
+        soothe_fxb = make_fbch(b"SthA", soothe_payload)
+        vvv_payload = b"<ValhallaVintageVerb/>"
+        vvv_fxb = make_fbch(b"vee3", vvv_payload)
+        missing_fxb = make_fbch(b"CNKS", b"kickstart state")
+
+        xml = """<Project>
+  <Transport><Tempo value="120"/></Transport>
+  <Structure><Track id="track-1" name="Synth" contentType="notes">
+    <Devices>
+      <Vst2Plugin id="d1" loaded="true" deviceID="1483109208" deviceName="Serum_x64 5"
+        deviceVendor="Xfer Records" deviceRole="instrument">
+        <State external="false" path="plugins/serum.fxb"/>
+      </Vst2Plugin>
+      <Vst2Plugin id="d2" loaded="true" deviceID="1400137793" deviceName="soothe64"
+        deviceVendor="oeksound" deviceRole="audioFX">
+        <State external="false" path="plugins/soothe.fxb"/>
+      </Vst2Plugin>
+      <Vst2Plugin id="d3" loaded="true" deviceID="1986356531" deviceName="ValhallaVintageVerb"
+        deviceVendor="Valhalla DSP, LLC" deviceRole="audioFX">
+        <State external="false" path="plugins/vvv.fxb"/>
+      </Vst2Plugin>
+      <Vst2Plugin id="d4" loaded="true" deviceID="1129204563" deviceName="Kickstart-64bit"
+        deviceVendor="Nicky Romero" deviceRole="audioFX">
+        <State external="false" path="plugins/kickstart.fxb"/>
+      </Vst2Plugin>
+    </Devices>
+  </Track></Structure>
+  <Arrangement><Lanes timeUnit="beats">
+    <Lanes track="track-1"><Clips><Clip time="0" duration="1">
+      <Notes><Note time="0" duration="1" key="60" vel="1"/></Notes>
+    </Clip></Clips></Lanes>
+  </Lanes></Arrangement>
+</Project>"""
+        source = self.root / "vst2-migrate" / "Vst2Migrate.dawproject"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("project.xml", xml)
+            archive.writestr("plugins/serum.fxb", serum_fxb)
+            archive.writestr("plugins/soothe.fxb", soothe_fxb)
+            archive.writestr("plugins/vvv.fxb", vvv_fxb)
+            archive.writestr("plugins/kickstart.fxb", missing_fxb)
+
+        cache_dir = self.root / "PluginCacheVst2"
+        cache_dir.mkdir()
+        serum_bin = self.root / "Serum.vst3"
+        serum_bin.write_bytes(b"serum")
+        soothe_bin = self.root / "soothe64.vst3"
+        soothe_bin.write_bytes(b"soothe")
+        vvv_bin = self.root / "ValhallaVintageVerb.vst3"
+        vvv_bin.write_bytes(b"vvv")
+        (cache_dir / "scanned_plugins.json").write_text(
+            json.dumps(
+                {
+                    "plugins": [
+                        {
+                            "format": "VST3",
+                            "name": "Serum",
+                            "manufacturer": "Xfer Records",
+                            "path": str(serum_bin),
+                            "pluginId": "56535458667358736572756D00000000",
+                            "isInstrument": True,
+                        },
+                        {
+                            "format": "VST3",
+                            "name": "soothe",
+                            "manufacturer": "oeksound",
+                            "path": str(soothe_bin),
+                            "pluginId": "ABCDEF019182FAEB4F656B5353746841",
+                            "isInstrument": False,
+                        },
+                        {
+                            "format": "VST3",
+                            "name": "ValhallaVintageVerb",
+                            "manufacturer": "Valhalla DSP, LLC",
+                            "path": str(vvv_bin),
+                            "pluginId": "5653547665653376616C68616C6C6176",
+                            "isInstrument": False,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        template = self.make_splicex_template()
+        _scanned_vst3_plugins.cache_clear()
+        with patch("splicex_project._create_plugin_cache_dir", return_value=cache_dir):
+            outcomes = export_batch(
+                plan_exports([source], self.output),
+                native_template=template,
+            )
+
+        self.assertIsNone(outcomes[0][2])
+        data = json.loads(
+            gzip.decompress((self.output / "Vst2Migrate" / "Vst2Migrate.splicex").read_bytes())
+        )
+        track = next(
+            t
+            for t in data["playground"]["steamProjectState"]["project"]["structure"]
+            if t.get("name") == "Synth"
+        )
+        devices = track["channel"]["devices"]
+        self.assertEqual([d["deviceName"] for d in devices], ["Serum", "soothe", "ValhallaVintageVerb"])
+        self.assertEqual([d["deviceRole"] for d in devices], ["instrument", "audioFX", "audioFX"])
+
+        def decode_comp(device):
+            raw = base64.b64decode(device["pluginState"])
+            size = struct.unpack_from("<I", raw, 4)[0]
+            root = ET.fromstring(raw[8 : 8 + size])
+            return _decode_juce_base64(root.findtext("IComponent"))
+
+        # Serum & JUCE soothe use unwrapped FBCh payload; Steinberg-wrapped Valhalla uses VstW + FXB
+        self.assertEqual(decode_comp(devices[0]), serum_payload)
+        self.assertEqual(decode_comp(devices[1]), soothe_payload)
+        self.assertEqual(
+            decode_comp(devices[2]),
+            b"VstW\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x00" + vvv_fxb,
+        )
+        warnings = outcomes[0][1]["warnings"]
+        self.assertTrue(any("migrated to installed VST3 'Serum'" in w for w in warnings))
+        self.assertTrue(any("Kickstart-64bit" in w and "no matching installed VST3" in w for w in warnings))
+
     def test_skips_repro5_when_template_only_identifies_repro1(self):
         project, component_state, controller_state = self.make_vst3_project(
             self.root / "repro-vst3",

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import time
 import uuid
@@ -28,6 +29,14 @@ _JUCE_BASE64_LOOKUP = {
     character: index for index, character in enumerate(_JUCE_BASE64_ALPHABET)
 }
 _HEX_PLUGIN_ID_RE = re.compile(r"[0-9A-Fa-f]{32}")
+_VSTW_HEADER = b"VstW\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x00"
+# VST3 plugins that use Steinberg's 565354 ("VST") class-ID prefix for VST2
+# compatibility yet read/write the unwrapped raw FXB/FXP chunk directly in
+# IComponent::setState() instead of a VstW-wrapped FXB container.
+_RAW_CHUNK_VST2_COMPAT_VST3_IDS = {
+    "56535458667358736572756D00000000",  # Xfer Records Serum
+    "565354415438314175746F2D54756E65",  # Antares Auto-Tune
+}
 
 
 @dataclass(frozen=True)
@@ -39,11 +48,13 @@ class _ScannedVst3Plugin:
     uid: int | None
     multi_class: bool
     is_create_primary: bool
+    is_instrument: bool | None = None
 
 
 @dataclass(frozen=True)
 class _ResolvedVst3Plugin:
     path: Path | None
+    plugin_id: str | None = None
     name: str | None = None
     vendor: str | None = None
     skip_reason: str | None = None
@@ -341,6 +352,10 @@ def _scanned_vst3_plugins() -> tuple[
                 )
             else:
                 is_primary = False
+            raw_is_instrument = item.get("isInstrument")
+            is_instrument = (
+                raw_is_instrument if isinstance(raw_is_instrument, bool) else None
+            )
             scanned = _ScannedVst3Plugin(
                 plugin_id=plugin_id,
                 name=name,
@@ -349,6 +364,7 @@ def _scanned_vst3_plugins() -> tuple[
                 uid=uid,
                 multi_class=multi_class,
                 is_create_primary=is_primary,
+                is_instrument=is_instrument,
             )
             entries.append(scanned)
             by_id.setdefault(plugin_id, scanned)
@@ -421,6 +437,169 @@ def _installed_vst3_paths() -> tuple[Path, ...]:
         except OSError:
             continue
     return tuple(sorted(paths, key=lambda path: str(path).casefold()))
+
+
+def _vst2_fx_id_hex(source_device: Any) -> str | None:
+    raw_id = str(getattr(source_device, "plugin_id", "")).strip()
+    if raw_id:
+        try:
+            return struct.pack(">I", int(raw_id) & 0xFFFFFFFF).hex().upper()
+        except ValueError:
+            if re.fullmatch(r"[0-9A-Fa-f]{8}", raw_id):
+                return raw_id.upper()
+    raw_state = getattr(source_device, "component_state", None)
+    if isinstance(raw_state, bytes) and len(raw_state) >= 20 and raw_state[:4] == b"CcnK":
+        return raw_state[16:20].hex().upper()
+    return None
+
+
+def _vst3_compat_vst2_fx_id(vst3_plugin_id: str) -> str | None:
+    plugin_id = vst3_plugin_id.upper()
+    if len(plugin_id) != 32:
+        return None
+    if plugin_id.startswith("565354"):
+        return plugin_id[6:14]
+    if plugin_id.startswith("ABCDEF019182FAEB"):
+        return plugin_id[24:32]
+    return None
+
+
+def _extract_fxb_chunk(fxb_data: bytes) -> bytes | None:
+    if len(fxb_data) < 20 or fxb_data[:4] != b"CcnK":
+        return None
+    magic = fxb_data[8:12]
+    if magic == b"FBCh" and len(fxb_data) >= 160:
+        chunk_size = struct.unpack_from(">I", fxb_data, 156)[0]
+        if 160 + chunk_size <= len(fxb_data):
+            return fxb_data[160 : 160 + chunk_size]
+    if magic == b"FPCh" and len(fxb_data) >= 60:
+        chunk_size = struct.unpack_from(">I", fxb_data, 56)[0]
+        if 60 + chunk_size <= len(fxb_data):
+            return fxb_data[60 : 60 + chunk_size]
+    return None
+
+
+def _template_uses_vstw(template_device: dict[str, Any] | None) -> bool | None:
+    if template_device is None:
+        return None
+    plugin_state = template_device.get("pluginState")
+    if not isinstance(plugin_state, str) or not plugin_state:
+        return None
+    try:
+        raw = base64.b64decode(plugin_state)
+        if len(raw) < 9 or not raw.startswith(b"VC2!"):
+            return None
+        xml_len = int.from_bytes(raw[4:8], "little")
+        root = ET.fromstring(raw[8 : 8 + xml_len].decode("utf-8"))
+        encoded_comp = root.findtext("IComponent")
+        if not encoded_comp:
+            return None
+        return _decode_juce_base64(encoded_comp.strip()).startswith(b"VstW")
+    except (ValueError, UnicodeDecodeError, ET.ParseError, KeyError):
+        return None
+
+
+def _vst2_fxb_to_vst3_component(
+    fxb_data: bytes,
+    vst3_plugin_id: str,
+    template_device: dict[str, Any] | None,
+) -> bytes | None:
+    template_vstw = _template_uses_vstw(template_device)
+    if template_vstw is True:
+        return _VSTW_HEADER + fxb_data
+    if template_vstw is False:
+        return _extract_fxb_chunk(fxb_data)
+    normalized_id = vst3_plugin_id.upper()
+    if (
+        normalized_id.startswith("ABCDEF019182FAEB")
+        or normalized_id in _RAW_CHUNK_VST2_COMPAT_VST3_IDS
+    ):
+        return _extract_fxb_chunk(fxb_data)
+    return _VSTW_HEADER + fxb_data
+
+
+def _resolve_vst2_counterpart(
+    source_device: Any,
+    template_devices: list[dict[str, Any]],
+    template_plugin_ids: dict[int, set[str]],
+) -> tuple[_ResolvedVst3Plugin, dict[str, Any] | None]:
+    fx_id_hex = _vst2_fx_id_hex(source_device)
+    if fx_id_hex is None:
+        return _ResolvedVst3Plugin(path=None), None
+
+    normalized_role = _normalized_device_role(source_device.role)
+    want_instrument = normalized_role == "instrument"
+    scanned_by_id, _ = _scanned_vst3_plugins()
+    matches = [
+        plugin
+        for plugin in scanned_by_id.values()
+        if _vst3_compat_vst2_fx_id(plugin.plugin_id) == fx_id_hex
+        and (
+            plugin.is_instrument is None
+            or plugin.is_instrument == want_instrument
+        )
+    ]
+    if len(matches) == 1:
+        matched = matches[0]
+        if matched.multi_class and not matched.is_create_primary:
+            return (
+                _ResolvedVst3Plugin(
+                    path=None,
+                    plugin_id=matched.plugin_id,
+                    name=matched.name,
+                    vendor=matched.vendor,
+                    skip_reason=(
+                        f"matches multi-class VST3 bundle {matched.path.name!r}, "
+                        "and Splice Create cannot select secondary classes in a "
+                        "multi-class VST3 bundle"
+                    ),
+                ),
+                None,
+            )
+        template_device = next(
+            (
+                device
+                for device in template_devices
+                if _normalized_device_role(device.get("deviceRole", "")).casefold()
+                == normalized_role.casefold()
+                and matched.plugin_id in template_plugin_ids.get(id(device), set())
+            ),
+            None,
+        )
+        if _vst3_binary_path(str(matched.path)) is not None:
+            return (
+                _ResolvedVst3Plugin(
+                    path=matched.path,
+                    plugin_id=matched.plugin_id,
+                    name=matched.name or source_device.name,
+                    vendor=matched.vendor or source_device.vendor,
+                ),
+                template_device,
+            )
+
+    # Fallback: match against VST3 devices present in the selected template
+    for device in template_devices:
+        if (
+            _normalized_device_role(device.get("deviceRole", "")).casefold()
+            != normalized_role.casefold()
+        ):
+            continue
+        template_path = device.get("pluginPath")
+        if not isinstance(template_path, str) or _vst3_binary_path(template_path) is None:
+            continue
+        for candidate_id in template_plugin_ids.get(id(device), set()):
+            if _vst3_compat_vst2_fx_id(candidate_id) == fx_id_hex:
+                return (
+                    _ResolvedVst3Plugin(
+                        path=Path(template_path),
+                        plugin_id=candidate_id,
+                        name=device.get("deviceName") or source_device.name,
+                        vendor=device.get("deviceVendor") or source_device.vendor,
+                    ),
+                    device,
+                )
+
+    return _ResolvedVst3Plugin(path=None), None
 
 
 def _resolve_vst3_plugin(
@@ -614,14 +793,17 @@ def _new_vst3_device(
     plugin_path: Path,
     canonical_name: str | None = None,
     canonical_vendor: str | None = None,
+    vst3_plugin_id: str | None = None,
 ) -> dict[str, Any]:
     del template_devices  # Generic devices use a clean schema instead of cloning unrelated plugins.
+    effective_plugin_id = (vst3_plugin_id or source_device.plugin_id or "").upper()
     normalized_role = _normalized_device_role(source_device.role)
     is_effect = normalized_role == "audioFX"
     if template_device is not None:
         native_device = _rekey_ids(copy.deepcopy(template_device))
         class_id_match = (
-            source_device.plugin_id.upper()
+            bool(effective_plugin_id)
+            and effective_plugin_id
             in template_plugin_ids.get(id(template_device), set())
         )
         if (
@@ -676,8 +858,8 @@ def _new_vst3_device(
             },
         }
     )
-    if source_device.plugin_id and _HEX_PLUGIN_ID_RE.fullmatch(source_device.plugin_id):
-        native_device["deviceID"] = source_device.plugin_id.upper()
+    if effective_plugin_id and _HEX_PLUGIN_ID_RE.fullmatch(effective_plugin_id):
+        native_device["deviceID"] = effective_plugin_id
     enabled = native_device.get("enabled")
     if isinstance(enabled, dict):
         enabled["value"] = source_device.enabled
@@ -930,22 +1112,79 @@ def create_splicex(
         track["channel"]["devices"] = []
         track["channel"]["sends"] = []
         for source_device in source_track.devices:
-            if source_device.plugin_type != "vst3":
+            if source_device.plugin_type not in ("vst3", "vst2"):
                 continue
             role = source_device.role.casefold()
             if role not in ("instrument", "audiofx", "audioeffect", "effect"):
                 project.warnings.append(
-                    f"VST3 device {source_device.name!r} on track "
-                    f"{source_track.name!r} has unsupported role "
+                    f"{source_device.plugin_type.upper()} device {source_device.name!r} "
+                    f"on track {source_track.name!r} has unsupported role "
                     f"{source_device.role!r} and was not loaded."
                 )
                 continue
             if source_device.component_state is None:
+                if source_device.plugin_type == "vst3":
+                    project.warnings.append(
+                        f"VST3 {source_device.role} {source_device.name!r} on track "
+                        f"{source_track.name!r} has no embedded preset state and was not loaded."
+                    )
+                continue
+
+            if source_device.plugin_type == "vst2":
+                resolved, template_device = _resolve_vst2_counterpart(
+                    source_device, template_devices, template_plugin_ids
+                )
+                if resolved.path is None or resolved.plugin_id is None:
+                    if resolved.skip_reason is not None:
+                        project.warnings.append(
+                            f"VST2 plugin {source_device.name!r} on track "
+                            f"{source_track.name!r} was skipped because its VST3 "
+                            f"counterpart {resolved.skip_reason}."
+                        )
+                    else:
+                        project.warnings.append(
+                            f"VST2 plugin {source_device.name!r} on track "
+                            f"{source_track.name!r} has no matching installed VST3 "
+                            "counterpart; its state is not transferred."
+                        )
+                    continue
+                converted_component = _vst2_fxb_to_vst3_component(
+                    source_device.component_state,
+                    resolved.plugin_id,
+                    template_device,
+                )
+                if converted_component is None:
+                    project.warnings.append(
+                        f"VST2 plugin {source_device.name!r} on track "
+                        f"{source_track.name!r} uses a non-chunk FXB/FXP preset "
+                        f"format that could not be converted for VST3 "
+                        f"{resolved.name!r}."
+                    )
+                    continue
+                native_device = _new_vst3_device(
+                    source_device,
+                    template_device,
+                    template_devices,
+                    template_plugin_ids,
+                    resolved.path,
+                    canonical_name=resolved.name,
+                    canonical_vendor=resolved.vendor,
+                    vst3_plugin_id=resolved.plugin_id,
+                )
+                native_device["pluginState"] = _native_vst3_state_chunks(
+                    converted_component, None
+                )
+                if isinstance(native_device.get("enabled"), dict):
+                    native_device["enabled"]["value"] = source_device.enabled
+                track["channel"]["devices"].append(native_device)
                 project.warnings.append(
-                    f"VST3 {source_device.role} {source_device.name!r} on track "
-                    f"{source_track.name!r} has no embedded preset state and was not loaded."
+                    f"VST2 {source_device.role} {source_device.name!r} on track "
+                    f"{source_track.name!r} was migrated to installed VST3 "
+                    f"{native_device['deviceName']!r} (best-effort state transfer); "
+                    "verify its preset in Create."
                 )
                 continue
+
             template_device = _matching_template_device(
                 source_device, template_devices, template_plugin_ids
             )

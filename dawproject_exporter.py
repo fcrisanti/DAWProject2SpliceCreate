@@ -304,49 +304,55 @@ def _parse_project(source: Path) -> Project:
                     "true",
                     "1",
                 )
-                if plugin_type != "vst3":
+                if is_external:
                     warnings.append(
-                        f"{plugin_type.upper()} plugin {plugin.name!r} on track "
-                        f"{track.name!r} is unsupported; its state is not transferred."
-                    )
-                elif is_external:
-                    warnings.append(
-                        f"VST3 preset for {plugin.name!r} on track {track.name!r} "
-                        "is external and was not included."
+                        f"{plugin_type.upper()} preset for {plugin.name!r} on track "
+                        f"{track.name!r} is external and was not included."
                     )
                 else:
                     try:
                         safe_state_path = _archive_path(state_path)
                         if state_path not in members:
                             raise ExportError(
-                                f"VST3 preset asset is missing: {state_path!r}."
+                                f"{plugin_type.upper()} preset asset is missing: {state_path!r}."
                             )
                         with zipfile.ZipFile(source) as archive:
                             state_info = archive.getinfo(state_path)
                             if state_info.file_size > MAX_VST3_PRESET_BYTES:
                                 raise ExportError(
-                                    f"VST3 preset exceeds the 64 MiB limit: {state_path!r}."
+                                    f"{plugin_type.upper()} preset exceeds the 64 MiB limit: {state_path!r}."
                                 )
                             preset_data = archive.read(state_info)
-                        preset_plugin_id, component, controller = _vst3_preset_chunks(
-                            preset_data, safe_state_path.as_posix()
-                        )
-                        if plugin.plugin_id and preset_plugin_id != plugin.plugin_id.upper():
-                            raise ExportError(
-                                f"VST3 preset ID does not match plugin {plugin.name!r}."
+                        if plugin_type == "vst3":
+                            preset_plugin_id, component, controller = _vst3_preset_chunks(
+                                preset_data, safe_state_path.as_posix()
                             )
-                        plugin.component_state = component
-                        plugin.controller_state = controller
+                            if plugin.plugin_id and preset_plugin_id != plugin.plugin_id.upper():
+                                raise ExportError(
+                                    f"VST3 preset ID does not match plugin {plugin.name!r}."
+                                )
+                            plugin.component_state = component
+                            plugin.controller_state = controller
+                        else:
+                            if len(preset_data) < 20 or preset_data[:4] != b"CcnK":
+                                raise ExportError(
+                                    f"Plugin state is not a VST2 FXB/FXP bank or preset: {safe_state_path.as_posix()!r}."
+                                )
+                            if not plugin.plugin_id:
+                                plugin.plugin_id = str(
+                                    struct.unpack_from(">I", preset_data, 16)[0]
+                                )
+                            plugin.component_state = preset_data
                         plugin.preset_path = safe_state_path.as_posix()
                     except (ExportError, KeyError) as exc:
                         warnings.append(
-                            f"VST3 preset for {plugin.name!r} on track {track.name!r} "
-                            f"could not be converted: {exc}"
+                            f"{plugin_type.upper()} preset for {plugin.name!r} on track "
+                            f"{track.name!r} could not be converted: {exc}"
                         )
             elif plugin_type != "vst3":
                 warnings.append(
                     f"{plugin_type.upper()} plugin {plugin.name!r} on track "
-                    f"{track.name!r} is unsupported; its state is not transferred."
+                    f"{track.name!r} has no embedded preset state and was not loaded."
                 )
             track.devices.append(plugin)
         seen_clips: set[int] = set()
@@ -632,7 +638,7 @@ def _manifest(
             ),
             "MIDI carries note timing, pitch, velocity, tempo, and time signature; it does not render plugin instruments or preserve their sound.",
             "Bundled audio files are copied unchanged. Clip placement and source offsets are described in the manifest, not baked into audio.",
-            "VST3 instruments and audio effects are transferred directly when their embedded preset can be read and the matching installed plugin can be identified unambiguously. Secondary classes in multi-class VST3 bundles and VST2 plugin states are not transferred.",
+            "VST3 instruments and audio effects are transferred directly when their embedded preset can be read and the matching installed plugin can be identified unambiguously. VST2 plugins with a matching installed VST3 counterpart (by VST2 four-character ID) are migrated best-effort to VST3; VST2 plugins without a VST3 counterpart and secondary classes in multi-class VST3 bundles are not transferred.",
             "Audio references missing from the DAWproject archive are listed but cannot be rendered or included.",
         ],
     }
