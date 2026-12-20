@@ -1,4 +1,4 @@
-"""Create a Splice Create project from a user-selected native project template."""
+"""Create a Splice Create .splicex project (built-in schema or optional template)."""
 
 from __future__ import annotations
 
@@ -110,6 +110,226 @@ def _rekey_ids(value: Any) -> Any:
         return item
 
     return replace(value)
+
+
+def _default_channel(
+    role: str = "regular", destination: str | None = None
+) -> dict[str, Any]:
+    channel: dict[str, Any] = {
+        "role": role,
+        "type": "channel",
+        "audioChannels": 2,
+        "id": _new_id(),
+        "volume": {
+            "type": "realParameter",
+            "id": _new_id(),
+            "name": "Volume",
+            "value": 0,
+            "min": -60,
+            "max": 12,
+            "unit": "decibel",
+        },
+        "pan": {
+            "type": "realParameter",
+            "id": _new_id(),
+            "name": "Pan",
+            "value": 0,
+            "min": -1,
+            "max": 1,
+            "unit": "linear",
+        },
+        "mute": {
+            "type": "boolParameter",
+            "id": _new_id(),
+            "name": "Mute",
+            "value": False,
+        },
+        "solo": False,
+        "devices": [],
+        "sends": [],
+    }
+    if destination is not None:
+        channel["destination"] = destination
+    return channel
+
+
+def _default_template_data() -> dict[str, Any]:
+    """Build a clean native Splice Create (v2 / dawStateVersion 8) project skeleton."""
+    master_channel = _default_channel(role="master")
+    master_id = master_channel["id"]
+    audio_lane_id = _new_id()
+    note_lane_id = _new_id()
+    audio_track_id = _new_id()
+    note_track_id = _new_id()
+    master_track = {
+        "type": "track",
+        "id": _new_id(),
+        "contentType": ["audio"],
+        "name": "Master",
+        "color": "#FFFFFF",
+        "channel": master_channel,
+    }
+    audio_track = {
+        "type": "track",
+        "id": audio_track_id,
+        "contentType": ["audio"],
+        "name": "Audio",
+        "activeContentId": audio_lane_id,
+        "color": "#B068D0",
+        "metadata": {
+            "type": "metadata",
+            "id": _new_id(),
+            "audioInput": "Input 1-2 (Stereo)",
+        },
+        "recordArmed": False,
+        "channel": _default_channel(role="regular", destination=master_id),
+    }
+    note_track = {
+        "type": "track",
+        "id": note_track_id,
+        "contentType": ["notes"],
+        "name": "Instrument",
+        "activeContentId": note_lane_id,
+        "color": "#C07030",
+        "recordArmed": False,
+        "metadata": {
+            "type": "metadata",
+            "id": _new_id(),
+            "inputMonitoring": False,
+            "armFollowsSelection": True,
+            "monitoringFollowsSelection": True,
+        },
+        "channel": _default_channel(role="regular", destination=master_id),
+    }
+    return {
+        "version": 2,
+        "projectId": _new_id(),
+        "name": "Untitled",
+        "createdAt": 0,
+        "modifiedAt": 0,
+        "playground": {
+            "steamProjectState": {
+                "project": {
+                    "type": "project",
+                    "id": _new_id(),
+                    "structure": [master_track, audio_track, note_track],
+                    "name": "Untitled",
+                    "scenes": [],
+                    "sections": [],
+                    "arrangement": {
+                        "type": "arrangement",
+                        "id": _new_id(),
+                        "lanes": {
+                            "type": "lanes",
+                            "id": _new_id(),
+                            "lanes": [
+                                {
+                                    "id": audio_lane_id,
+                                    "track": audio_track_id,
+                                    "type": "clips",
+                                    "clips": [],
+                                },
+                                {
+                                    "id": note_lane_id,
+                                    "track": note_track_id,
+                                    "type": "clips",
+                                    "clips": [],
+                                },
+                            ],
+                        },
+                        "markers": {"type": "markers", "id": _new_id(), "markers": []},
+                    },
+                    "application": {
+                        "type": "application",
+                        "name": "steam",
+                        "version": "0.0.1",
+                    },
+                    "version": "21",
+                    "transport": {
+                        "type": "transport",
+                        "tempo": {
+                            "type": "realParameter",
+                            "id": _new_id(),
+                            "name": "Tempo",
+                            "value": 120,
+                            "min": 60,
+                            "max": 240,
+                            "unit": "bpm",
+                        },
+                        "timeSignature": {
+                            "type": "timeSignatureParameter",
+                            "id": _new_id(),
+                            "numerator": 4,
+                            "denominator": 4,
+                        },
+                        "looping": False,
+                        "useHostTransport": False,
+                        "stopPosition": {
+                            "type": "position",
+                            "value": 0,
+                            "timeUnit": "beats",
+                        },
+                        "loopStart": {
+                            "type": "position",
+                            "value": 0,
+                            "timeUnit": "beats",
+                        },
+                        "loopStop": {
+                            "type": "position",
+                            "value": 16,
+                            "timeUnit": "beats",
+                        },
+                    },
+                    "syncSettings": {
+                        "id": _new_id(),
+                        "keySync": True,
+                        "timeSync": True,
+                        "type": "syncSettings",
+                    },
+                },
+                "audition": {},
+            },
+            "dawStateVersion": 8,
+            "pixelsPerSecond": 30,
+            "verticalZoom": 1,
+            "snapToGridEnabled": True,
+            "auditionInstrument": None,
+            "trackViewModels": {},
+            "automationState": {
+                "selectedParameters": {},
+                "laneViewModels": {},
+                "extraLanes": {},
+                "expandedTracks": [],
+                "foldedTracks": [],
+            },
+            "presets": {"devicePresets": {}},
+            "view": {
+                "timelineScrollX": 0,
+                "timelineScrollY": 0,
+                "playheadBeat": 0,
+                "openClip": None,
+                "midiEditorViewport": {
+                    "scaleView": {"key": None, "highlight": False, "fold": False},
+                    "pixelsPerPPQN": 0.2827731918238994,
+                    "rowHeight": 17,
+                    "offsetX": 0,
+                    "offsetY": 52,
+                },
+                "selectedClipIds": [],
+                "isExplicitMultiSelect": False,
+                "selectedTrackIds": [],
+                "insertMarker": {
+                    "beat": 0,
+                    "trackIndex": -1,
+                    "endTrackIndex": -1,
+                    "clipId": None,
+                },
+            },
+        },
+        "chat": {"timeline": [], "contextAssets": []},
+        "chatHistory": [],
+        "files": {},
+    }
 
 
 def _load_template(path: Path) -> dict[str, Any]:
@@ -978,10 +1198,11 @@ def _audio_clip(
         "algorithm": "stretch",
         "file": {"type": "fileReference", "path": audio_file_path},
     }
+    clip_id = _new_id()
     native_clip.update(
         {
             "type": "clip",
-            "id": _new_id(),
+            "id": clip_id,
             "name": clip_name,
             "contentTimeUnit": "beats",
             "loop": False,
@@ -993,6 +1214,24 @@ def _audio_clip(
             "enable": True,
             "time": round(source_clip.start_beat, 6),
             "duration": round(duration_beats, 6),
+            "pitchShift": {
+                "type": "realParameter",
+                "id": f"{clip_id}-pitch",
+                "name": "Clip Pitch",
+                "value": 0,
+                "min": -48,
+                "max": 48,
+                "unit": "semitones",
+            },
+            "volume": {
+                "type": "realParameter",
+                "id": _new_id(),
+                "name": "Volume",
+                "value": 0,
+                "min": -60,
+                "max": 10,
+                "unit": "decibel",
+            },
             "content": {
                 "id": warps_id,
                 "type": "warps",
@@ -1020,7 +1259,7 @@ def _audio_clip(
 
 
 def create_splicex(
-    template_path: Path,
+    template_path: Path | None,
     project: Any,
     output_directory: Path,
     packaged_audio: dict[str, str],
@@ -1038,7 +1277,7 @@ def create_splicex(
         except (OSError, EOFError, gzip.BadGzipFile, json.JSONDecodeError):
             old_audio_paths = set()
 
-    data = _load_template(template_path)
+    data = _load_template(template_path) if template_path is not None else _default_template_data()
     native_project = data["playground"]["steamProjectState"]["project"]
     master_template = next(
         track for track in native_project["structure"] if track.get("name") == "Master"

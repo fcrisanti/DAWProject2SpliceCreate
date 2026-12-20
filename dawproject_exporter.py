@@ -649,11 +649,10 @@ def _readme(manifest: dict[str, Any]) -> str:
     native_file = manifest.get("native_splicex_file")
     if native_file:
         import_guidance = (
-            f"Open `{native_file}` in Splice Create. It was created using the selected "
-            "Create project as a template. The MIDI and audio files are also provided "
-            "separately for inspection or manual import if needed. Embedded VST3 "
-            "instruments and audio effects are transferred directly when matching "
-            "installed plugins are found."
+            f"Open `{native_file}` in Splice Create. The MIDI and audio files are also "
+            "provided separately for inspection or manual import if needed. Embedded "
+            "VST3 instruments and audio effects (and VST2 plugins with matching "
+            "installed VST3 counterparts) are transferred directly."
         )
     else:
         import_guidance = (
@@ -679,9 +678,8 @@ def _readme(manifest: dict[str, Any]) -> str:
         import_guidance,
         "",
         (
-            "The `.splicex` format is undocumented and Create-version-specific; this "
-            "project is generated from a Create template and should be checked in "
-            "your installed version because compatibility is not guaranteed."
+            "The `.splicex` format is undocumented and Create-version-specific; open "
+            "the generated project in your installed Create version and verify the result."
             if native_file
             else "This is a manual handoff package, not a native Create project or a direct-import operation."
         ),
@@ -738,6 +736,7 @@ def export_project(
     output: Path,
     dry_run: bool = False,
     native_template: Path | None = None,
+    generate_splicex: bool = False,
 ) -> dict[str, Any]:
     source = source.expanduser().resolve()
     output = output.expanduser().resolve()
@@ -750,6 +749,7 @@ def export_project(
     if output == source or output in source.parents:
         raise ExportError("Output directory cannot replace or contain the source file.")
 
+    want_splicex = generate_splicex or native_template is not None
     project = _parse_project(source)
     if native_template is not None:
         from splicex_project import SplicexTemplateError, validate_template
@@ -786,9 +786,7 @@ def export_project(
     present_audio = len(audio_refs & project.archive_members)
     missing_audio = sorted(audio_refs - project.archive_members)
     if dry_run:
-        native_file = (
-            f"{source.stem}.splicex" if native_template is not None else None
-        )
+        native_file = f"{source.stem}.splicex" if want_splicex else None
         manifest = _manifest(project, {}, missing_audio, native_file)
         return {
             "dry_run": True,
@@ -815,7 +813,7 @@ def export_project(
                 )
         packaged_audio, missing_audio = _copy_audio_assets(source, staging, project)
         native_file = None
-        if native_template is not None:
+        if want_splicex:
             from splicex_project import SplicexTemplateError, create_splicex
 
             try:
@@ -864,7 +862,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--splicex-template",
         type=Path,
-        help="Create a .splicex project using a project saved by Splice Create as a template",
+        help="Optional .splicex project saved by Splice Create to use as a custom template instead of the built-in layout",
+    )
+    parser.add_argument(
+        "--no-splicex",
+        action="store_true",
+        help="Export only MIDI, bundled media, manifest, and README without generating a .splicex project",
     )
     args = parser.parse_args(argv)
     try:
@@ -873,6 +876,7 @@ def main(argv: list[str] | None = None) -> int:
             args.output,
             dry_run=args.dry_run,
             native_template=args.splicex_template,
+            generate_splicex=not args.no_splicex,
         )
     except (ExportError, OSError, zipfile.BadZipFile) as exc:
         print(f"Error: {exc}", file=sys.stderr)

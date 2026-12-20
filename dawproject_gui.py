@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import os
 import queue
+import subprocess
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -11,10 +14,23 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 from dawproject_exporter import ExportError, export_project
-from splicex_project import SplicexTemplateError, validate_template
 
 
 BatchOutcome = tuple[Path, dict[str, object] | None, str | None]
+
+
+def open_directory(path: Path) -> Path:
+    """Open an existing folder in the system file manager."""
+    target = path.expanduser().resolve()
+    if not target.is_dir():
+        raise ExportError(f"Folder does not exist yet: {target}")
+    if sys.platform == "win32":
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+    return target
 
 
 def plan_exports(
@@ -60,6 +76,7 @@ def export_batch(
     native_template: Path | None = None,
     on_item: Callable[[int, int, Path, dict[str, object] | None, str | None], None]
     | None = None,
+    generate_splicex: bool = True,
 ) -> list[BatchOutcome]:
     """Run each planned export and keep processing if one song fails."""
     completed: list[BatchOutcome] = []
@@ -70,6 +87,7 @@ def export_batch(
                 destination,
                 dry_run=preview,
                 native_template=native_template,
+                generate_splicex=generate_splicex,
             )
             error = None
         except Exception as exc:
@@ -85,8 +103,8 @@ class ExporterApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("DAWproject to Splice Create")
-        self.root.geometry("820x660")
-        self.root.minsize(680, 560)
+        self.root.geometry("820x600")
+        self.root.minsize(680, 500)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
 
         self.sources: list[Path] = []
@@ -94,15 +112,6 @@ class ExporterApp:
         self.busy = False
         self.output_directory = tk.StringVar(
             value=str(Path.home() / "Documents" / "Splice Create Exports")
-        )
-        self.template_file = tk.StringVar(
-            value=str(
-                Path.home()
-                / "Documents"
-                / "Splice Projects"
-                / "Untitled"
-                / "Untitled.splicex"
-            )
         )
         self.status = tk.StringVar(value="Add one or more DAWproject files to begin.")
 
@@ -145,28 +154,23 @@ class ExporterApp:
 
         ttk.Label(outer, text="Export packages into:").pack(anchor="w")
         output_frame = ttk.Frame(outer)
-        output_frame.pack(fill="x", pady=(4, 12))
+        output_frame.pack(fill="x", pady=(4, 8))
         self.output_entry = ttk.Entry(output_frame, textvariable=self.output_directory)
         self.output_entry.pack(side="left", fill="x", expand=True)
         self.browse_button = ttk.Button(
             output_frame, text="Browse…", command=self._choose_output
         )
         self.browse_button.pack(side="left", padx=(8, 0))
-
-        ttk.Label(outer, text="Splice Create project template (.splicex):").pack(anchor="w")
-        template_frame = ttk.Frame(outer)
-        template_frame.pack(fill="x", pady=(4, 12))
-        self.template_entry = ttk.Entry(template_frame, textvariable=self.template_file)
-        self.template_entry.pack(side="left", fill="x", expand=True)
-        self.template_button = ttk.Button(
-            template_frame, text="Browse…", command=self._choose_template
+        self.open_folder_button = ttk.Button(
+            output_frame, text="Open folder", command=self._open_output_folder
         )
-        self.template_button.pack(side="left", padx=(8, 0))
+        self.open_folder_button.pack(side="left", padx=(8, 0))
+
         ttk.Label(
             outer,
-            text="The template is read-only. Installed VST3 instruments and audio effects with embedded presets are transferred directly without needing to pre-load them in the template. VST2 plugins with a matching installed VST3 counterpart are migrated best-effort.",
+            text="Installed VST3 instruments and audio effects with embedded presets are transferred directly into the generated .splicex project. VST2 plugins with a matching installed VST3 counterpart are migrated best-effort.",
             wraplength=760,
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 12))
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x")
@@ -227,21 +231,19 @@ class ExporterApp:
         if folder:
             self.output_directory.set(folder)
 
-    def _choose_template(self) -> None:
-        initial = self.template_file.get().strip()
-        initial_dir = (
-            str(Path(initial).parent)
-            if initial
-            else str(Path.home() / "Documents")
-        )
-        selected = filedialog.askopenfilename(
-            parent=self.root,
-            title="Choose a Splice Create project template",
-            initialdir=initial_dir,
-            filetypes=(("Splice Create projects", "*.splicex"), ("All files", "*.*")),
-        )
-        if selected:
-            self.template_file.set(selected)
+    def _open_output_folder(self) -> None:
+        output_text = self.output_directory.get().strip()
+        if not output_text:
+            messagebox.showerror(
+                "Choose a destination",
+                "Select an export folder first.",
+                parent=self.root,
+            )
+            return
+        try:
+            open_directory(Path(output_text))
+        except (ExportError, OSError) as exc:
+            messagebox.showerror("Cannot open folder", str(exc), parent=self.root)
 
     def _preview(self) -> None:
         self._start_batch(preview=True)
@@ -253,20 +255,6 @@ class ExporterApp:
         output_text = self.output_directory.get().strip()
         if not output_text:
             messagebox.showerror("Choose a destination", "Select an export folder first.")
-            return
-        template_text = self.template_file.get().strip()
-        if not template_text:
-            messagebox.showerror(
-                "Choose a template",
-                "Select a .splicex project saved by Splice Create.",
-                parent=self.root,
-            )
-            return
-        template_path = Path(template_text)
-        try:
-            validate_template(template_path)
-        except SplicexTemplateError as exc:
-            messagebox.showerror("Invalid template", str(exc), parent=self.root)
             return
         try:
             plan = plan_exports(
@@ -282,7 +270,7 @@ class ExporterApp:
             question = (
                 f"Export {len(plan)} song(s) into:\n\n{Path(output_text).expanduser()}\n\n"
                 "Each song will be placed in its own new folder. Existing package folders "
-                "will not be overwritten. A .splicex project will be created using the selected template."
+                "will not be overwritten. A .splicex project will be created for each song."
             )
             if not messagebox.askyesno("Confirm export", question, parent=self.root):
                 return
@@ -295,7 +283,7 @@ class ExporterApp:
         self._set_controls_enabled(False)
         threading.Thread(
             target=self._run_batch,
-            args=(plan, preview, template_path),
+            args=(plan, preview),
             daemon=True,
         ).start()
 
@@ -303,7 +291,6 @@ class ExporterApp:
         self,
         plan: list[tuple[Path, Path]],
         preview: bool,
-        native_template: Path,
     ) -> None:
         def publish_item(
             index: int,
@@ -314,7 +301,7 @@ class ExporterApp:
         ) -> None:
             self.events.put(("item", (index, total, source, result, error, preview)))
 
-        completed = export_batch(plan, preview, native_template, publish_item)
+        completed = export_batch(plan, preview, None, publish_item)
         self.events.put(("done", (completed, preview)))
 
     def _poll_events(self) -> None:
@@ -396,8 +383,6 @@ class ExporterApp:
             self.clear_button,
             self.output_entry,
             self.browse_button,
-            self.template_entry,
-            self.template_button,
             self.preview_button,
             self.export_button,
         ):

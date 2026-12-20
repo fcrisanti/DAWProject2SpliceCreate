@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dawproject_exporter import ExportError
-from dawproject_gui import export_batch, plan_exports
+from dawproject_gui import export_batch, open_directory, plan_exports
 from splicex_project import (
     _decode_juce_base64,
     _encode_juce_base64,
@@ -440,7 +440,45 @@ class BatchPlanningTests(unittest.TestCase):
         self.assertTrue(all(error is None for _, _, error in outcomes))
         self.assertTrue((self.output / "First" / "manifest.json").is_file())
         self.assertTrue((self.output / "Second" / "manifest.json").is_file())
+        self.assertTrue((self.output / "First" / "First.splicex").is_file())
+        self.assertTrue((self.output / "Second" / "Second.splicex").is_file())
         self.assertEqual(len(list(self.output.glob("*/midi/*.mid"))), 2)
+
+    def test_generates_clean_splicex_without_any_template_file(self):
+        project = self.make_project(self.root / "no-tpl", "NoTemplateSong.dawproject")
+        outcomes = export_batch(plan_exports([project], self.output))
+        self.assertIsNone(outcomes[0][2])
+        self.assertEqual(outcomes[0][1]["native_splicex_file"], "NoTemplateSong.splicex")
+        package = self.output / "NoTemplateSong"
+        data = json.loads(
+            gzip.decompress((package / "NoTemplateSong.splicex").read_bytes())
+        )
+        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["playground"]["dawStateVersion"], 8)
+        native_project = data["playground"]["steamProjectState"]["project"]
+        self.assertEqual(native_project["version"], "21")
+        tracks = native_project["structure"]
+        self.assertEqual([t["name"] for t in tracks], ["Master", "Keys", "Drums"])
+        # Clean built-in tracks start at 0 dB volume with no leaked template state
+        for track in tracks:
+            self.assertEqual(track["channel"]["volume"]["value"], 0)
+        audio_clip = native_project["arrangement"]["lanes"]["lanes"][1]["clips"][0]
+        self.assertEqual(audio_clip["volume"]["value"], 0)
+        self.assertEqual(audio_clip["pitchShift"]["value"], 0)
+        self.assertTrue(
+            (package / audio_clip["content"]["content"]["file"]["path"]).is_file()
+        )
+
+    def test_open_directory_launches_existing_folder_and_rejects_missing(self):
+        missing = self.root / "does-not-exist"
+        with self.assertRaisesRegex(ExportError, "does not exist"):
+            open_directory(missing)
+        with patch("dawproject_gui.os.startfile", create=True) as mock_start, patch(
+            "dawproject_gui.subprocess.Popen"
+        ) as mock_popen:
+            opened = open_directory(self.output)
+        self.assertEqual(opened, self.output.resolve())
+        self.assertTrue(mock_start.called or mock_popen.called)
 
     def test_native_splicex_is_generated_from_read_only_template(self):
         project = self.make_project(self.root / "native", "NativeSong.dawproject")

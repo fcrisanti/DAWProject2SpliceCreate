@@ -18,25 +18,27 @@ Launch the GUI with:
 python .\dawproject_gui.py
 ```
 
-Add one or more `.dawproject` files, choose an export destination and a `.splicex` template saved by Create, then use **Preview selected** to inspect the batch. **Export selected** creates a separate package folder for each song, containing a `.splicex` file, MIDI, bundled audio, and a mapping guide. Installed VST3 instruments and audio effects are carried directly into the project when their installed plugin paths can be identified unambiguously (using Splice Create's `scanned_plugins.json` plugin cache by VST3 class ID, matching devices in the template, or local VST3 bundles). Devices do not need to be pre-loaded in the selected template. Skipped plugins and unsupported devices are reported in the GUI log and manifest. The template is only a read-only starting point; it is never modified. Existing package folders and duplicate song names are rejected rather than overwritten. The GUI defaults to `Documents\Splice Create Exports` and looks for a template at `Documents\Splice Projects\Untitled\Untitled.splicex`; use **Browse…** to select another template.
+Add one or more `.dawproject` files and choose an export destination, then use **Preview selected** to inspect the batch. **Export selected** creates a separate package folder for each song containing a `.splicex` project, MIDI, bundled audio, and a mapping guide, with no Splice Create template file required. Use **Open folder** next to the export destination to open the export directory in your file manager. Installed VST3 instruments and audio effects are carried directly into the project when their installed plugin paths can be identified unambiguously (using Splice Create's `scanned_plugins.json` plugin cache by VST3 class ID or local VST3 bundles), and VST2 plugins with a matching installed VST3 counterpart are migrated best-effort. Skipped plugins and unsupported devices are reported in the GUI log and manifest. Existing package folders and duplicate song names are rejected rather than overwritten. The GUI defaults to `Documents\Splice Create Exports`.
 
 ### Command line
 
-First inspect the project without creating output. Supply `--splicex-template` to preview native-project generation:
+First inspect the project without creating output:
 
 ```powershell
-python .\dawproject_exporter.py "C:\path\to\song.dawproject" --output "C:\path\to\export-package" --splicex-template "C:\path\to\CreateTemplate.splicex" --dry-run
+python .\dawproject_exporter.py "C:\path\to\song.dawproject" --output "C:\path\to\export-package" --dry-run
 ```
 
 When the counts and output location look right, export the package. The destination must not already exist:
 
 ```powershell
-python .\dawproject_exporter.py "C:\path\to\song.dawproject" --output "C:\path\to\export-package" --splicex-template "C:\path\to\CreateTemplate.splicex"
+python .\dawproject_exporter.py "C:\path\to\song.dawproject" --output "C:\path\to\export-package"
 ```
+
+You can optionally supply `--splicex-template "C:\path\to\CreateTemplate.splicex"` to base the project on a custom `.splicex` saved by a newer Create version, or `--no-splicex` to export only MIDI and media.
 
 The package contains:
 
-- `<song-name>.splicex`: created using the selected Create project as a template
+- `<song-name>.splicex`: native Splice Create project generated from the built-in schema (or optional `--splicex-template`)
 - `midi\`: one Standard MIDI file per note track, with note timing, pitch, velocity, project tempo, and meter
 - `media\`: audio files referenced by clips and bundled inside the DAWproject archive, copied unchanged
 - `manifest.json`: source track IDs, track and clip names, beat positions, durations, MIDI counts, and media mapping
