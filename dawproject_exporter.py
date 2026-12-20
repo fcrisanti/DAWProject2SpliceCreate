@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import zipfile
@@ -22,6 +24,8 @@ TICKS_PER_BEAT = 960
 MAX_ARCHIVE_ENTRIES = 50_000
 MAX_UNCOMPRESSED_BYTES = 4 * 1024**3
 MAX_PROJECT_XML_BYTES = 50 * 1024**2
+MAX_VST3_PRESET_BYTES = 64 * 1024**2
+MAX_VST3_STATE_BYTES = 256 * 1024**2
 
 
 class ExportError(Exception):
@@ -35,6 +39,19 @@ class AudioReference:
     duration_seconds: float | None = None
     sample_rate: int | None = None
     channels: int | None = None
+
+
+@dataclass
+class PluginDevice:
+    plugin_type: str
+    plugin_id: str
+    name: str
+    vendor: str
+    role: str
+    enabled: bool = True
+    component_state: bytes | None = None
+    controller_state: bytes | None = None
+    preset_path: str | None = None
 
 
 @dataclass
@@ -54,11 +71,13 @@ class Track:
     content_type: str
     clips: list[Clip] = field(default_factory=list)
     midi_path: str | None = None
+    devices: list[PluginDevice] = field(default_factory=list)
 
 
 @dataclass
 class Project:
     source_name: str
+    source_path: Path
     tempo_bpm: float
     numerator: int
     denominator: int
@@ -143,6 +162,46 @@ def _to_beats(value: float, unit: str, tempo_bpm: float) -> float:
     raise ExportError(f"Unsupported DAWproject time unit {unit!r}.")
 
 
+def _validate_vst3_chunk(data: bytes, path: str) -> bytes:
+    if len(data) > MAX_VST3_STATE_BYTES:
+        raise ExportError(f"VST3 preset state exceeds the size limit: {path!r}.")
+    return data
+
+
+def _vst3_preset_chunks(data: bytes, path: str) -> tuple[str, bytes, bytes | None]:
+    if len(data) < 48 or data[:4] != b"VST3":
+        raise ExportError(f"Plugin state is not a VST3 preset: {path!r}.")
+    plugin_id = data[8:40].decode("ascii", errors="replace").upper()
+    list_offset = struct.unpack_from("<Q", data, 40)[0]
+    if list_offset + 8 > len(data) or data[list_offset : list_offset + 4] != b"List":
+        raise ExportError(f"Invalid VST3 preset chunk list in {path!r}.")
+    chunk_count = struct.unpack_from("<I", data, list_offset + 4)[0]
+    if chunk_count > 100 or list_offset + 8 + chunk_count * 20 > len(data):
+        raise ExportError(f"Invalid VST3 preset chunk count in {path!r}.")
+
+    chunks: dict[str, bytes] = {}
+    offset = list_offset + 8
+    for _ in range(chunk_count):
+        chunk_id = data[offset : offset + 4].decode("ascii", errors="replace")
+        chunk_offset, chunk_size = struct.unpack_from("<QQ", data, offset + 4)
+        offset += 20
+        if chunk_offset < 48 or chunk_offset + chunk_size > list_offset:
+            if chunk_size:
+                raise ExportError(f"Invalid VST3 preset chunk range in {path!r}.")
+            chunks[chunk_id] = b""
+            continue
+        chunks[chunk_id] = data[chunk_offset : chunk_offset + chunk_size]
+    if "Comp" not in chunks:
+        raise ExportError(f"VST3 preset has no component state: {path!r}.")
+    component = _validate_vst3_chunk(chunks["Comp"], path)
+    controller = (
+        _validate_vst3_chunk(chunks["Cont"], path)
+        if chunks.get("Cont")
+        else None
+    )
+    return plugin_id, component, controller
+
+
 def _parse_project(source: Path) -> Project:
     try:
         with zipfile.ZipFile(source) as archive:
@@ -211,6 +270,85 @@ def _parse_project(source: Path) -> Project:
             name=source_track.get("name", f"Track {track_id}"),
             content_type=source_track.get("contentType", "unknown"),
         )
+        for plugin_element in source_track.iter():
+            plugin_element_name = _local_name(plugin_element.tag).lower()
+            if plugin_element_name not in ("vst3plugin", "vst2plugin"):
+                continue
+            plugin_type = "vst3" if plugin_element_name == "vst3plugin" else "vst2"
+            plugin = PluginDevice(
+                plugin_type=plugin_type,
+                plugin_id=plugin_element.get("deviceID", ""),
+                name=plugin_element.get("deviceName", "Unknown plugin"),
+                vendor=plugin_element.get("deviceVendor", ""),
+                role=plugin_element.get("deviceRole", ""),
+                enabled=next(
+                    (
+                        element.get("value", "true").lower() not in ("false", "0")
+                        for element in plugin_element
+                        if _local_name(element.tag).lower() == "enabled"
+                    ),
+                    True,
+                ),
+            )
+            state_element = next(
+                (
+                    element
+                    for element in plugin_element
+                    if _local_name(element.tag).lower() == "state"
+                ),
+                None,
+            )
+            if state_element is not None:
+                state_path = state_element.get("path", "")
+                is_external = state_element.get("external", "false").lower() in (
+                    "true",
+                    "1",
+                )
+                if plugin_type != "vst3":
+                    warnings.append(
+                        f"{plugin_type.upper()} plugin {plugin.name!r} on track "
+                        f"{track.name!r} is unsupported; its state is not transferred."
+                    )
+                elif is_external:
+                    warnings.append(
+                        f"VST3 preset for {plugin.name!r} on track {track.name!r} "
+                        "is external and was not included."
+                    )
+                else:
+                    try:
+                        safe_state_path = _archive_path(state_path)
+                        if state_path not in members:
+                            raise ExportError(
+                                f"VST3 preset asset is missing: {state_path!r}."
+                            )
+                        with zipfile.ZipFile(source) as archive:
+                            state_info = archive.getinfo(state_path)
+                            if state_info.file_size > MAX_VST3_PRESET_BYTES:
+                                raise ExportError(
+                                    f"VST3 preset exceeds the 64 MiB limit: {state_path!r}."
+                                )
+                            preset_data = archive.read(state_info)
+                        preset_plugin_id, component, controller = _vst3_preset_chunks(
+                            preset_data, safe_state_path.as_posix()
+                        )
+                        if plugin.plugin_id and preset_plugin_id != plugin.plugin_id.upper():
+                            raise ExportError(
+                                f"VST3 preset ID does not match plugin {plugin.name!r}."
+                            )
+                        plugin.component_state = component
+                        plugin.controller_state = controller
+                        plugin.preset_path = safe_state_path.as_posix()
+                    except (ExportError, KeyError) as exc:
+                        warnings.append(
+                            f"VST3 preset for {plugin.name!r} on track {track.name!r} "
+                            f"could not be converted: {exc}"
+                        )
+            elif plugin_type != "vst3":
+                warnings.append(
+                    f"{plugin_type.upper()} plugin {plugin.name!r} on track "
+                    f"{track.name!r} is unsupported; its state is not transferred."
+                )
+            track.devices.append(plugin)
         seen_clips: set[int] = set()
         for clip_element in _find_descendants(lane, "Clip"):
             if id(clip_element) in seen_clips:
@@ -321,6 +459,7 @@ def _parse_project(source: Path) -> Project:
         warnings.append("No tracks with clips were found in the arrangement.")
     return Project(
         source_name=source.name,
+        source_path=source,
         tempo_bpm=tempo_bpm,
         numerator=numerator,
         denominator=denominator,
@@ -456,6 +595,16 @@ def _manifest(
                 "track_name": track.name,
                 "content_type": track.content_type,
                 "midi_file": track.midi_path,
+                "plugins": [
+                    {
+                        "name": device.name,
+                        "vendor": device.vendor,
+                        "type": device.plugin_type,
+                        "role": device.role,
+                        "embedded_preset": device.component_state is not None,
+                    }
+                    for device in track.devices
+                ],
                 "clip_count": len(track.clips),
                 "clips": clip_rows,
             }
@@ -483,7 +632,7 @@ def _manifest(
             ),
             "MIDI carries note timing, pitch, velocity, tempo, and time signature; it does not render plugin instruments or preserve their sound.",
             "Bundled audio files are copied unchanged. Clip placement and source offsets are described in the manifest, not baked into audio.",
-            "Devices, effects, mixer routing, automation, and other DAW-specific state are not converted.",
+            "VST3 instruments and audio effects are transferred directly when their embedded preset can be read and the matching installed plugin can be identified unambiguously. Secondary classes in multi-class VST3 bundles and VST2 plugin states are not transferred.",
             "Audio references missing from the DAWproject archive are listed but cannot be rendered or included.",
         ],
     }
@@ -496,7 +645,9 @@ def _readme(manifest: dict[str, Any]) -> str:
         import_guidance = (
             f"Open `{native_file}` in Splice Create. It was created using the selected "
             "Create project as a template. The MIDI and audio files are also provided "
-            "separately for inspection or manual import if needed."
+            "separately for inspection or manual import if needed. Embedded VST3 "
+            "instruments and audio effects are transferred directly when matching "
+            "installed plugins are found."
         )
     else:
         import_guidance = (

@@ -2,17 +2,51 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import gzip
 import hashlib
 import json
+import os
 import re
 import shutil
+import sys
 import time
 import uuid
 import wave
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+
+_JUCE_BASE64_ALPHABET = (
+    ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+)
+_JUCE_BASE64_LOOKUP = {
+    character: index for index, character in enumerate(_JUCE_BASE64_ALPHABET)
+}
+_HEX_PLUGIN_ID_RE = re.compile(r"[0-9A-Fa-f]{32}")
+
+
+@dataclass(frozen=True)
+class _ScannedVst3Plugin:
+    plugin_id: str
+    name: str
+    vendor: str
+    path: Path
+    uid: int | None
+    multi_class: bool
+    is_create_primary: bool
+
+
+@dataclass(frozen=True)
+class _ResolvedVst3Plugin:
+    path: Path | None
+    name: str | None = None
+    vendor: str | None = None
+    skip_reason: str | None = None
 
 
 class SplicexTemplateError(Exception):
@@ -126,6 +160,534 @@ def _time_parameter(template: dict[str, Any], value: float) -> dict[str, Any]:
     result = copy.deepcopy(template)
     result["value"] = round(value, 6)
     return result
+
+
+def _encode_juce_base64(value: bytes) -> str:
+    """Encode bytes using JUCE's MemoryBlock::toBase64Encoding() format."""
+    parts = [f"{len(value)}."]
+    length = len(value)
+    offset = 0
+    while offset < length:
+        b0 = value[offset]
+        b1 = value[offset + 1] if offset + 1 < length else 0
+        b2 = value[offset + 2] if offset + 2 < length else 0
+        combined = b0 | (b1 << 8) | (b2 << 16)
+        remaining = length - offset
+        count = 4 if remaining >= 3 else (3 if remaining == 2 else 2)
+        for shift in range(count):
+            parts.append(_JUCE_BASE64_ALPHABET[(combined >> (6 * shift)) & 0x3F])
+        offset += 3
+    return "".join(parts)
+
+
+def _decode_juce_base64(encoded: str) -> bytes:
+    """Decode JUCE's MemoryBlock::toBase64Encoding() string back to raw bytes."""
+    size_text, payload = encoded.split(".", 1)
+    expected_length = int(size_text)
+    output = bytearray()
+    position = 0
+    payload_length = len(payload)
+    while position < payload_length and len(output) < expected_length:
+        chunk = [
+            _JUCE_BASE64_LOOKUP[character]
+            for character in payload[position : position + 4]
+        ]
+        while len(chunk) < 4:
+            chunk.append(0)
+        combined = chunk[0] | (chunk[1] << 6) | (chunk[2] << 12) | (chunk[3] << 18)
+        output.append(combined & 0xFF)
+        if len(output) < expected_length:
+            output.append((combined >> 8) & 0xFF)
+        if len(output) < expected_length:
+            output.append((combined >> 16) & 0xFF)
+        position += 4
+    return bytes(output)
+
+
+def _native_vst3_state_chunks(
+    component_state: bytes, controller_state: bytes | None
+) -> str:
+    state_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?> <VST3PluginState>'
+        f"<IComponent>{_encode_juce_base64(component_state)}</IComponent>"
+    )
+    if controller_state is not None:
+        state_xml += (
+            f"<IEditController>{_encode_juce_base64(controller_state)}</IEditController>"
+        )
+    state_xml += "</VST3PluginState>"
+    state_bytes = state_xml.encode("utf-8")
+    wrapped_state = b"VC2!" + len(state_bytes).to_bytes(4, "little") + state_bytes + b"\0"
+    return base64.b64encode(wrapped_state).decode("ascii")
+
+
+def _native_vst3_state(plugin: Any) -> str:
+    return _native_vst3_state_chunks(
+        plugin.component_state, plugin.controller_state
+    )
+
+
+def _create_plugin_cache_dir() -> Path | None:
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "splice" / "Create" / "PluginCache")
+        candidates.append(
+            Path.home() / "AppData" / "Local" / "splice" / "Create" / "PluginCache"
+        )
+    elif sys.platform == "darwin":
+        candidates.append(
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "Splice"
+            / "Create"
+            / "PluginCache"
+        )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _engine_plugin_descriptions(cache_dir: Path) -> dict[str, tuple[str, int | None]]:
+    xml_path = cache_dir / "engine_plugin_descriptions.xml"
+    try:
+        if not xml_path.is_file() or xml_path.stat().st_size > 16 * 1024 * 1024:
+            return {}
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+    except (OSError, ET.ParseError):
+        return {}
+
+    descriptions: dict[str, tuple[str, int | None]] = {}
+    for entry in root.findall("ENTRY"):
+        key = entry.get("key", "")
+        if not key.casefold().endswith("::vst3"):
+            continue
+        plugin_element = entry.find("PLUGIN")
+        if plugin_element is None:
+            continue
+        plugin_path = key[:-6]
+        name = plugin_element.get("name", "")
+        uid_hex = plugin_element.get("uniqueId", "")
+        uid: int | None = None
+        if uid_hex:
+            try:
+                uid = int(uid_hex, 16)
+            except ValueError:
+                uid = None
+        descriptions[plugin_path.casefold()] = (name, uid)
+    return descriptions
+
+
+@lru_cache(maxsize=1)
+def _scanned_vst3_plugins() -> tuple[
+    dict[str, _ScannedVst3Plugin], dict[str, tuple[_ScannedVst3Plugin, ...]]
+]:
+    cache_dir = _create_plugin_cache_dir()
+    if cache_dir is None:
+        return {}, {}
+    scanned_path = cache_dir / "scanned_plugins.json"
+    try:
+        if not scanned_path.is_file() or scanned_path.stat().st_size > 16 * 1024 * 1024:
+            return {}, {}
+        payload = json.loads(scanned_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, {}
+
+    raw_plugins = payload.get("plugins") if isinstance(payload, dict) else None
+    if not isinstance(raw_plugins, list):
+        return {}, {}
+
+    engine_descriptions = _engine_plugin_descriptions(cache_dir)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in raw_plugins:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("format", "")).upper() != "VST3":
+            continue
+        plugin_id = item.get("pluginId")
+        plugin_path = item.get("path")
+        if (
+            not isinstance(plugin_id, str)
+            or not _HEX_PLUGIN_ID_RE.fullmatch(plugin_id)
+            or not isinstance(plugin_path, str)
+            or not plugin_path
+        ):
+            continue
+        grouped.setdefault(plugin_path.casefold(), []).append(item)
+
+    by_id: dict[str, _ScannedVst3Plugin] = {}
+    by_path: dict[str, tuple[_ScannedVst3Plugin, ...]] = {}
+    for path_key, group in grouped.items():
+        multi_class = len(group) > 1
+        engine_primary = engine_descriptions.get(path_key)
+        entries: list[_ScannedVst3Plugin] = []
+        for item in group:
+            plugin_id = item["pluginId"].upper()
+            name = str(item.get("name", ""))
+            vendor = str(item.get("manufacturer", ""))
+            path = Path(item["path"])
+            raw_uid = item.get("uid")
+            uid = raw_uid if isinstance(raw_uid, int) else None
+            if not multi_class:
+                is_primary = True
+            elif engine_primary is not None:
+                engine_name, engine_uid = engine_primary
+                is_primary = (
+                    (engine_uid is not None and uid is not None and uid == engine_uid)
+                    or (bool(engine_name) and engine_name.casefold() == name.casefold())
+                )
+            else:
+                is_primary = False
+            scanned = _ScannedVst3Plugin(
+                plugin_id=plugin_id,
+                name=name,
+                vendor=vendor,
+                path=path,
+                uid=uid,
+                multi_class=multi_class,
+                is_create_primary=is_primary,
+            )
+            entries.append(scanned)
+            by_id.setdefault(plugin_id, scanned)
+        by_path[path_key] = tuple(entries)
+    return by_id, by_path
+
+
+def _vst3_binary_path(plugin_path: str) -> Path | None:
+    path = Path(plugin_path)
+    if path.is_file():
+        return path
+    if not path.is_dir():
+        return None
+
+    architecture_dirs = {
+        "win32": ("x86_64-win", "arm64-win", "x86-win"),
+        "linux": ("x86_64-linux", "aarch64-linux"),
+        "darwin": ("MacOS", "x86_64-macos", "aarch64-macos"),
+    }.get(sys.platform, ())
+    for architecture in architecture_dirs:
+        binaries = sorted((path / "Contents" / architecture).glob("*.vst3"))
+        same_name = [
+            binary
+            for binary in binaries
+            if binary.stem.casefold() == path.stem.casefold()
+        ]
+        if same_name:
+            return same_name[0]
+        if len(binaries) == 1:
+            return binaries[0]
+    return None
+
+
+def _vst3_roots() -> list[Path]:
+    roots: list[Path] = []
+    common_program_files = os.environ.get("CommonProgramFiles")
+    common_program_w6432 = os.environ.get("CommonProgramW6432")
+    program_files = os.environ.get("ProgramFiles")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)")
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    for base in (
+        Path(common_program_w6432) / "VST3" if common_program_w6432 else None,
+        Path(common_program_files) / "VST3" if common_program_files else None,
+        Path(program_files) / "Common Files" / "VST3" if program_files else None,
+        Path(program_files_x86) / "Common Files" / "VST3" if program_files_x86 else None,
+        Path(local_app_data) / "Programs" / "Common Files" / "VST3"
+        if local_app_data
+        else None,
+    ):
+        if base is not None and base.is_dir() and base not in roots:
+            roots.append(base)
+    return roots
+
+
+@lru_cache(maxsize=1)
+def _installed_vst3_paths() -> tuple[Path, ...]:
+    paths: set[Path] = set()
+    for root in _vst3_roots():
+        try:
+            candidates = root.rglob("*.vst3")
+            for candidate in candidates:
+                if not (candidate.is_file() or candidate.is_dir()):
+                    continue
+                if any(
+                    parent != candidate and parent.suffix.casefold() == ".vst3"
+                    for parent in candidate.parents
+                ):
+                    continue
+                paths.add(candidate.resolve())
+        except OSError:
+            continue
+    return tuple(sorted(paths, key=lambda path: str(path).casefold()))
+
+
+def _resolve_vst3_plugin(
+    source_device: Any, template_device: dict[str, Any] | None
+) -> _ResolvedVst3Plugin:
+    source_id = source_device.plugin_id.upper()
+    scanned_by_id, _ = _scanned_vst3_plugins()
+    scanned = scanned_by_id.get(source_id) if source_id else None
+    if scanned is not None and scanned.multi_class and not scanned.is_create_primary:
+        return _ResolvedVst3Plugin(
+            path=None,
+            name=scanned.name or source_device.name,
+            vendor=scanned.vendor or source_device.vendor,
+            skip_reason=(
+                f"shares multi-class VST3 bundle {scanned.path.name!r} with "
+                "another plugin, and Splice Create cannot select secondary "
+                "classes in a multi-class VST3 bundle"
+            ),
+        )
+
+    if template_device is not None:
+        template_path = template_device.get("pluginPath")
+        if isinstance(template_path, str) and _vst3_binary_path(template_path) is not None:
+            return _ResolvedVst3Plugin(
+                path=Path(template_path),
+                name=(scanned.name if scanned and scanned.name else None),
+                vendor=(scanned.vendor if scanned and scanned.vendor else None),
+            )
+
+    if scanned is not None and _vst3_binary_path(str(scanned.path)) is not None:
+        return _ResolvedVst3Plugin(
+            path=scanned.path,
+            name=scanned.name or source_device.name,
+            vendor=scanned.vendor or source_device.vendor,
+        )
+
+    resolved_path = _resolve_vst3_plugin_path(source_device, template_device)
+    if resolved_path is None:
+        return _ResolvedVst3Plugin(path=None)
+    return _ResolvedVst3Plugin(path=resolved_path)
+
+
+def _resolve_vst3_plugin_path(
+    source_device: Any, template_device: dict[str, Any] | None
+) -> Path | None:
+    if template_device is not None:
+        template_path = template_device.get("pluginPath")
+        if isinstance(template_path, str):
+            candidate = Path(template_path)
+            if _vst3_binary_path(template_path) is not None:
+                return candidate
+
+    installed = list(_installed_vst3_paths())
+    source_id = source_device.plugin_id.upper()
+    if source_id:
+        id_matches = [
+            path
+            for path in installed
+            if source_id in _vst3_plugin_ids({"pluginPath": str(path)})
+        ]
+        if len(id_matches) == 1:
+            return id_matches[0]
+        if len(id_matches) > 1:
+            name_matches = [
+                path
+                for path in id_matches
+                if path.stem.casefold() == source_device.name.casefold()
+            ]
+            if len(name_matches) == 1:
+                return name_matches[0]
+            return None
+
+    name_matches = [
+        path
+        for path in installed
+        if path.stem.casefold() == source_device.name.casefold()
+    ]
+    if len(name_matches) == 1:
+        return name_matches[0]
+    if len(name_matches) > 1:
+        vendor = source_device.vendor.casefold()
+        vendor_matches = [
+            path
+            for path in name_matches
+            if vendor and vendor in str(path).casefold()
+        ]
+        if len(vendor_matches) == 1:
+            return vendor_matches[0]
+    return None
+
+
+def _vst3_plugin_ids(device: dict[str, Any]) -> set[str]:
+    plugin_ids = {
+        value.upper()
+        for key in ("deviceID", "pluginId", "pluginUID")
+        if isinstance((value := device.get(key)), str)
+        and _HEX_PLUGIN_ID_RE.fullmatch(value)
+    }
+    plugin_path = device.get("pluginPath")
+    if not isinstance(plugin_path, str):
+        return plugin_ids
+
+    _, scanned_by_path = _scanned_vst3_plugins()
+    scanned_group = scanned_by_path.get(plugin_path.casefold(), ())
+    if len(scanned_group) == 1:
+        plugin_ids.add(scanned_group[0].plugin_id)
+    elif len(scanned_group) > 1:
+        device_name = str(device.get("deviceName", "")).casefold()
+        for item in scanned_group:
+            if item.is_create_primary and (
+                not device_name or item.name.casefold() == device_name
+            ):
+                plugin_ids.add(item.plugin_id)
+
+    path = Path(plugin_path)
+    if not path.is_dir():
+        return plugin_ids
+    module_info = path / "Contents" / "moduleinfo.json"
+    try:
+        if module_info.stat().st_size > 2 * 1024 * 1024:
+            return plugin_ids
+        contents = module_info.read_text(encoding="utf-8")
+    except OSError:
+        return plugin_ids
+
+    for field in re.finditer(r'"(?:CID|New|Old)"\s*:\s*("[^"]+"|\[[^\]]*\])', contents):
+        plugin_ids.update(
+            value.upper()
+            for value in re.findall(r'"([0-9A-Fa-f]{32})"', field.group(1))
+        )
+    return plugin_ids
+
+
+def _normalized_device_role(role: str) -> str:
+    lowered = role.casefold()
+    if lowered in ("audiofx", "audioeffect", "effect"):
+        return "audioFX"
+    if lowered == "instrument":
+        return "instrument"
+    return role
+
+
+def _matching_template_device(
+    source_device: Any,
+    template_devices: list[dict[str, Any]],
+    template_plugin_ids: dict[int, set[str]],
+) -> dict[str, Any] | None:
+    vendor = source_device.vendor.casefold()
+    role = _normalized_device_role(source_device.role).casefold()
+    exact_match = next(
+        (
+            device
+            for device in template_devices
+            if device.get("deviceName", "").casefold() == source_device.name.casefold()
+            and device.get("deviceVendor", "").casefold() == vendor
+            and _normalized_device_role(device.get("deviceRole", "")).casefold() == role
+        ),
+        None,
+    )
+    if exact_match is not None:
+        return exact_match
+
+    source_id = source_device.plugin_id.upper()
+    if source_id:
+        class_id_match = next(
+            (
+                device
+                for device in template_devices
+                if _normalized_device_role(device.get("deviceRole", "")).casefold()
+                == role
+                and source_id in template_plugin_ids.get(id(device), set())
+                and (
+                    not vendor
+                    or not device.get("deviceVendor")
+                    or device.get("deviceVendor", "").casefold() == vendor
+                )
+            ),
+            None,
+        )
+        if class_id_match is not None:
+            return class_id_match
+
+    return None
+
+
+def _new_vst3_device(
+    source_device: Any,
+    template_device: dict[str, Any] | None,
+    template_devices: list[dict[str, Any]],
+    template_plugin_ids: dict[int, set[str]],
+    plugin_path: Path,
+    canonical_name: str | None = None,
+    canonical_vendor: str | None = None,
+) -> dict[str, Any]:
+    del template_devices  # Generic devices use a clean schema instead of cloning unrelated plugins.
+    normalized_role = _normalized_device_role(source_device.role)
+    is_effect = normalized_role == "audioFX"
+    if template_device is not None:
+        native_device = _rekey_ids(copy.deepcopy(template_device))
+        class_id_match = (
+            source_device.plugin_id.upper()
+            in template_plugin_ids.get(id(template_device), set())
+        )
+        if (
+            template_device.get("deviceName", "").casefold()
+            == source_device.name.casefold()
+            or class_id_match
+        ):
+            device_name = template_device.get(
+                "deviceName", canonical_name or source_device.name
+            )
+            device_vendor = template_device.get(
+                "deviceVendor", canonical_vendor or source_device.vendor
+            )
+        else:
+            device_name = canonical_name or source_device.name
+            device_vendor = canonical_vendor or source_device.vendor
+    else:
+        native_device = {
+            "type": "device",
+            "id": _new_id(),
+            "pluginType": "vst3",
+            "supportedIO": {
+                "midiIn": not is_effect,
+                "midiOut": False,
+                "audioIn": is_effect,
+                "audioOut": True,
+            },
+            "enabled": {
+                "type": "boolParameter",
+                "id": _new_id(),
+                "value": source_device.enabled,
+            },
+            "loaded": False,
+            "parameters": [],
+        }
+        device_name = canonical_name or source_device.name
+        device_vendor = canonical_vendor or source_device.vendor
+
+    native_device.update(
+        {
+            "type": "device",
+            "pluginType": "vst3",
+            "deviceName": device_name,
+            "deviceVendor": device_vendor,
+            "deviceRole": normalized_role,
+            "pluginPath": str(plugin_path),
+            "supportedIO": {
+                "midiIn": not is_effect,
+                "midiOut": False,
+                "audioIn": is_effect,
+                "audioOut": True,
+            },
+        }
+    )
+    if source_device.plugin_id and _HEX_PLUGIN_ID_RE.fullmatch(source_device.plugin_id):
+        native_device["deviceID"] = source_device.plugin_id.upper()
+    enabled = native_device.get("enabled")
+    if isinstance(enabled, dict):
+        enabled["value"] = source_device.enabled
+    else:
+        native_device["enabled"] = {
+            "type": "boolParameter",
+            "id": _new_id(),
+            "value": source_device.enabled,
+        }
+    return native_device
 
 
 def _clip_duration(clip: Any, tempo_bpm: float) -> float:
@@ -315,6 +877,15 @@ def create_splicex(
         kind: _clip_template(native_project, kind) if track_templates[kind] else None
         for kind in ("notes", "audio")
     }
+    template_devices = [
+        device
+        for track in native_project["structure"]
+        for device in track.get("channel", {}).get("devices", [])
+        if device.get("pluginType") == "vst3"
+    ]
+    template_plugin_ids = {
+        id(device): _vst3_plugin_ids(device) for device in template_devices
+    }
 
     master = _rekey_ids(copy.deepcopy(master_template))
     master_id = master["id"]
@@ -358,6 +929,54 @@ def create_splicex(
         track["channel"]["destination"] = master_id
         track["channel"]["devices"] = []
         track["channel"]["sends"] = []
+        for source_device in source_track.devices:
+            if source_device.plugin_type != "vst3":
+                continue
+            role = source_device.role.casefold()
+            if role not in ("instrument", "audiofx", "audioeffect", "effect"):
+                project.warnings.append(
+                    f"VST3 device {source_device.name!r} on track "
+                    f"{source_track.name!r} has unsupported role "
+                    f"{source_device.role!r} and was not loaded."
+                )
+                continue
+            if source_device.component_state is None:
+                project.warnings.append(
+                    f"VST3 {source_device.role} {source_device.name!r} on track "
+                    f"{source_track.name!r} has no embedded preset state and was not loaded."
+                )
+                continue
+            template_device = _matching_template_device(
+                source_device, template_devices, template_plugin_ids
+            )
+            resolved = _resolve_vst3_plugin(source_device, template_device)
+            if resolved.path is None:
+                if resolved.skip_reason is not None:
+                    project.warnings.append(
+                        f"VST3 {source_device.role} {source_device.name!r} on track "
+                        f"{source_track.name!r} was skipped because it "
+                        f"{resolved.skip_reason}."
+                    )
+                else:
+                    project.warnings.append(
+                        f"VST3 {source_device.role} {source_device.name!r} on track "
+                        f"{source_track.name!r} was not loaded because its installed "
+                        "plugin path could not be identified unambiguously."
+                    )
+                continue
+            native_device = _new_vst3_device(
+                source_device,
+                template_device,
+                template_devices,
+                template_plugin_ids,
+                resolved.path,
+                canonical_name=resolved.name,
+                canonical_vendor=resolved.vendor,
+            )
+            native_device["pluginState"] = _native_vst3_state(source_device)
+            if isinstance(native_device.get("enabled"), dict):
+                native_device["enabled"]["value"] = source_device.enabled
+            track["channel"]["devices"].append(native_device)
         if isinstance(track.get("metadata"), dict):
             track["metadata"]["inputMonitoring"] = False
         native_tracks.append(track)

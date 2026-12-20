@@ -164,7 +164,7 @@ class ExporterApp:
         self.template_button.pack(side="left", padx=(8, 0))
         ttk.Label(
             outer,
-            text="The template is read-only. A new .splicex file is created in each song's package folder.",
+            text="The template is read-only. Installed VST3 instruments and audio effects with embedded presets are transferred directly without needing to pre-load them in the template. VST2 plugins and secondary classes in multi-class VST3 bundles are not restored.",
             wraplength=760,
         ).pack(anchor="w", pady=(0, 10))
 
@@ -327,6 +327,10 @@ class ExporterApp:
                     if error:
                         self._append_log(f"ERROR — {source.name}: {error}")
                     elif result is not None:
+                        warnings = result.get("warnings", [])
+                        if isinstance(warnings, list):
+                            for warning in warnings:
+                                self._append_log(f"WARNING — {source.name}: {warning}")
                         if preview:
                             self._append_log(
                                 f"PREVIEW — {source.name}: "
