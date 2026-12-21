@@ -1,59 +1,107 @@
-# DAWproject to Splice Create handoff
+# DAWproject to Splice Create
 
-A Python standard-library tool that reads a `.dawproject` ZIP/XML archive and creates a Splice Create handoff package. It exports MIDI note tracks, copies bundled audio, and directly transfers embedded VST3 instrument and audio-effect preset states into the generated `.splicex` project.
+**Version 1.0.0**
+
+A local desktop tool for transferring songs from DAWproject files into Splice Create. It can export one or more songs to separate `.splicex` projects, MIDI files, and bundled audio, with a manifest and a human-readable track map.
+
+![DAWproject to Splice Create GUI](screenshot.png)
+
+The `.splicex` format is undocumented and version-specific. Project generation and plugin transfer are best-effort; always check the result in your installed version of Splice Create.
+
+## Features
+
+- Select and batch-export `.dawproject` songs with a graphical interface.
+- Preview track, clip, MIDI-note, and bundled-audio counts before exporting.
+- Generate a `.splicex` project using the built-in project layout, or optionally use a `.splicex` file saved by Splice Create as a template.
+- Export note clips as Standard MIDI files with tempo and meter.
+- Copy audio assets embedded in the DAWproject archive.
+- Transfer embedded VST3 preset state when the plugin can be identified and the state format is supported.
+- Best-effort migration of VST2 state when a matching installed VST3 version is available.
+- Write a `manifest.json` and README with track/clip mapping, warnings, and limitations.
 
 ## Requirements
 
-- Python 3.10 or newer (standard library only; no third-party packages required)
-- Tkinter for the desktop interface (included with most Python installers)
-- A `.dawproject` file with a root-level `project.xml`
+- Python 3.10 or newer.
+- Tkinter for the desktop interface (normally included with Python installers).
+- Splice Create and the relevant plugins installed to open and use generated projects and plugin states.
 
-## Usage
+The exporter itself uses Python's standard library. No package installation is required.
 
-### Desktop interface
+## Getting started
 
-Launch the GUI with:
+Clone or download this repository, then run the graphical interface:
 
 ```powershell
 python .\dawproject_gui.py
 ```
 
-Add one or more `.dawproject` files and choose an export destination, then use **Preview selected** to inspect the batch. **Export selected** creates a separate package folder for each song containing a `.splicex` project, MIDI, bundled audio, and a mapping guide, with no Splice Create template file required. Use **Open folder** next to the export destination to open the export directory in your file manager. Installed VST3 instruments and audio effects are carried directly into the project when their installed plugin paths can be identified unambiguously (using Splice Create's `scanned_plugins.json` plugin cache by VST3 class ID or local VST3 bundles), and VST2 plugins with a matching installed VST3 counterpart are migrated best-effort. Skipped plugins and unsupported devices are reported in the GUI log and manifest. Existing package folders and duplicate song names are rejected rather than overwritten. The GUI defaults to `Documents\Splice Create Exports`.
+Add one or more `.dawproject` files, choose an export destination, and use **Preview selected** to inspect the batch. Choose **Export selected** to create one output folder per song. Existing output folders are not overwritten. Use **Open folder** to open the chosen destination in your file manager.
 
-### Command line
+## Command line
 
-First inspect the project without creating output:
+Preview a song without writing output:
 
 ```powershell
 python .\dawproject_exporter.py "C:\path\to\song.dawproject" --output "C:\path\to\export-package" --dry-run
 ```
 
-When the counts and output location look right, export the package. The destination must not already exist:
+Export it:
 
 ```powershell
 python .\dawproject_exporter.py "C:\path\to\song.dawproject" --output "C:\path\to\export-package"
 ```
 
-You can optionally supply `--splicex-template "C:\path\to\CreateTemplate.splicex"` to base the project on a custom `.splicex` saved by a newer Create version, or `--no-splicex` to export only MIDI and media.
+Optional arguments:
 
-The package contains:
+- `--splicex-template "C:\path\to\CreateTemplate.splicex"` uses an existing Create project as a template. The template is only read; it is not modified.
+- `--no-splicex` exports MIDI, bundled audio, the manifest, and the mapping README without generating a `.splicex` project.
 
-- `<song-name>.splicex`: native Splice Create project generated from the built-in schema (or optional `--splicex-template`)
-- `midi\`: one Standard MIDI file per note track, with note timing, pitch, velocity, project tempo, and meter
-- `media\`: audio files referenced by clips and bundled inside the DAWproject archive, copied unchanged
-- `manifest.json`: source track IDs, track and clip names, beat positions, durations, MIDI counts, and media mapping
-- `README.md`: readable track/clip mapping, manual import guidance, warnings, and limitations
+The output directory must be new. A failed export is reported rather than silently overwriting an existing package.
 
-Open the generated `.splicex` file in Splice Create. If it is not accepted by your installed Create version, use the MIDI and `media\` assets for manual import, and report the app version/error so the native file layout can be corrected.
+## Exported package
 
-## Limitations
+A typical song package contains:
 
-Splice Create's `.splicex` format is undocumented and version-specific. The exporter reads raw VST3 `.vstpreset` component (`Comp`) and controller (`Cont`) chunks unchanged (preserving plugin-internal compression such as zlib in Serum and East West Play), encodes them with JUCE's `MemoryBlock::toBase64Encoding()` format, and wraps them in Create's `VC2!` `<VST3PluginState>` envelope without hosting any plugins. Installed VST3 instruments and audio effects are matched by exact 32-character VST3 class ID via Splice Create's `scanned_plugins.json` cache (falling back to template devices and local VST3 bundle metadata/filenames); effect chain order follows the DAWproject device order. VST2 plugins with an installed VST3 counterpart matching their 4-character VST2 `fxID` (via Steinberg `565354<fxID>...` or JUCE `ABCDEF019182FAEB...<fxID>` class IDs) are migrated best-effort to VST3 using either the unwrapped `FBCh`/`FPCh` chunk (for JUCE and native raw-chunk plugins such as Serum and soothe) or Steinberg's 16-byte `VstW` wrapper header (for Steinberg-wrapped VST3 plugins such as Sylenth1 and Valhalla). VST2 plugins without an installed VST3 counterpart, mixer routing, automation, audio warp markers, and other DAW-specific state are not converted. Secondary classes in multi-class VST3 bundles (such as Repro-5 inside `Repro-1(x64).vst3`) are skipped unless `engine_plugin_descriptions.xml` selects that class, because Create 0.5.41 keys external plugins by `<pluginPath>::vst3` without a class ID. MIDI contains notes, not rendered audio. Embedded audio is copied unchanged, and external/missing media is not fetched or rendered. The template and source DAWproject are read-only; outputs are written to the new package folder.
+```text
+SongName/
+├── SongName.splicex
+├── midi/
+├── media/
+├── manifest.json
+└── README.md
+```
+
+The exact files depend on the source song. MIDI is created for note tracks. Audio embedded in the DAWproject is copied unchanged; external or missing audio is reported and is not fetched or rendered. The manifest records source tracks, clips, timing, exported media, plugin-transfer results, and warnings.
+
+## Plugin and format limitations
+
+- Splice Create's `.splicex` project format is undocumented and may change between Create versions. A generated project should be opened and checked in Create.
+- Plugin-state support depends on the state embedded in the DAWproject, an identifiable installed plugin, and compatibility with Create. A plugin that is absent from an optional template may still be represented using a generic VST3 device entry, but successful loading and preset restoration are not guaranteed.
+- Audio effects may require a compatible Create effect-device definition. Some effects may therefore be skipped if a suitable device cannot be constructed.
+- VST2 migration is best-effort and requires an identifiable matching installed VST3 counterpart. It is not a general VST2-to-VST3 converter.
+- Multi-class VST3 bundles can be ambiguous. Secondary plugin classes may be skipped if Create cannot identify them unambiguously.
+- Some plugin states are known not to load in all tested Create/plugin combinations (including East West Play 6.1.9 in Create 0.5.41).
+- MIDI contains note events, not rendered instrument audio. Mixer routing, automation, audio warp markers, and other DAW-specific state are not converted.
+- External media is not copied from arbitrary paths; only media bundled in the DAWproject archive is included.
 
 ## Tests
 
-Run the standard-library tests with:
+Run the test suite with:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+## Privacy and licensing
+
+The exporter processes projects locally and writes output to the destination you choose. Source projects are read-only and are not uploaded by the exporter.
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details. Check the relevant software, plugin, audio, and project licenses before redistributing any generated/exported content.
+
+## Contributing
+
+Contributions are welcome! Please feel free to submit issues or pull requests on GitHub.
+
+## Disclaimer
+
+This tool is not affiliated with or endorsed by Splice or the DAWproject specification maintainers. The `.splicex` format is undocumented and reverse-engineered. Always verify exported projects in Splice Create before use.

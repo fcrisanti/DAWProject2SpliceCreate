@@ -1,0 +1,9 @@
+# Local diagnostics and exported project content
+/diagnostics/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local Windows shortcuts
+*.lnk

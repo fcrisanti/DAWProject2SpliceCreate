@@ -1,0 +1,5 @@
+# DAWproject to Splice Create Exporter
+# Python 3.10+ required
+# All dependencies are part of Python's standard library.
+# Tkinter is required for the GUI and is typically included with Python installers.
+# No additional package installation needed.
