@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 import os
 import queue
@@ -170,7 +170,14 @@ class ExporterApp:
 
         ttk.Label(
             outer,
-            text="Installed VST3 instruments and audio effects with embedded presets are transferred directly into the generated .splicex project. VST2 plugins with a matching installed VST3 counterpart are migrated best-effort.",
+            text=(
+                "Installed VST3 instruments and audio effects with embedded presets, "
+                "track volume/pan, and channel/VST automation are transferred directly "
+                "into the generated .splicex project (VST2 plugins with a matching "
+                "installed VST3 counterpart are migrated best-effort). If a companion "
+                "Studio One .song file sits beside the .dawproject, muted tracks, "
+                "clips, MIDI notes, and disabled automation lanes are imported automatically."
+            ),
             wraplength=760,
         ).pack(anchor="w", pady=(0, 12))
 
@@ -320,19 +327,23 @@ class ExporterApp:
                         if isinstance(warnings, list):
                             for warning in warnings:
                                 self._append_log(f"WARNING — {source.name}: {warning}")
+                        mute_detail = self._format_mute_detail(result)
+                        auto_detail = self._format_automation_detail(result, preview)
                         if preview:
                             self._append_log(
                                 f"PREVIEW — {source.name}: "
                                 f"{result['note_tracks']} MIDI track(s), "
                                 f"{result['note_events']} note(s), "
                                 f"{result['audio_assets_to_copy']} bundled audio asset(s), "
-                                f"{len(result['audio_assets_missing'])} missing/external; "
+                                f"{len(result['audio_assets_missing'])} missing/external"
+                                f"{mute_detail}{auto_detail}; "
                                 f"{result['native_splicex_file']} will be created."
                             )
                         else:
                             self._append_log(
                                 f"EXPORTED — {source.name} → {result['output']} "
-                                f"({result['audio_assets_copied']} audio asset(s) copied; "
+                                f"({result['audio_assets_copied']} audio asset(s) copied"
+                                f"{mute_detail}{auto_detail}; "
                                 f"{result['native_splicex_file']} created)."
                             )
                     self.status.set(f"{'Previewed' if preview else 'Processed'} {index} of {total}.")
@@ -370,6 +381,58 @@ class ExporterApp:
                 f"All {failures} song(s) failed. See the log for details.",
                 parent=self.root,
             )
+
+    @staticmethod
+    def _format_mute_detail(result: dict[str, object]) -> str:
+        summary = result.get("mute_summary")
+        if not isinstance(summary, dict):
+            return ""
+        tracks = int(summary.get("muted_tracks", 0) or 0)
+        clips = int(summary.get("muted_clips", 0) or 0)
+        notes = int(summary.get("muted_notes", 0) or 0)
+        song_name = result.get("studio_one_song")
+        if not (tracks or clips or notes):
+            return ""
+        parts = []
+        if tracks:
+            parts.append(f"{tracks} muted track(s)")
+        if clips:
+            parts.append(f"{clips} muted clip(s)")
+        if notes:
+            parts.append(f"{notes} muted note(s)")
+        source_suffix = f" via {song_name}" if song_name else ""
+        return f", {', '.join(parts)}{source_suffix}"
+
+    @staticmethod
+    def _format_automation_detail(
+        result: dict[str, object], preview: bool
+    ) -> str:
+        summary = result.get("automation_summary")
+        if not isinstance(summary, dict):
+            return ""
+        lanes = int(
+            (
+                summary.get("automation_lanes")
+                if preview
+                else summary.get(
+                    "splicex_automation_lanes", summary.get("automation_lanes")
+                )
+            )
+            or 0
+        )
+        points = int(
+            (
+                summary.get("automation_points")
+                if preview
+                else summary.get(
+                    "splicex_automation_points", summary.get("automation_points")
+                )
+            )
+            or 0
+        )
+        if not lanes:
+            return ""
+        return f", {lanes} automation lane(s) ({points} pt(s))"
 
     def _append_log(self, text: str) -> None:
         self.log.configure(state="normal")

@@ -13,8 +13,10 @@ The `.splicex` format is undocumented and version-specific. Project generation a
 - Select and batch-export `.dawproject` songs with a graphical interface.
 - Preview track, clip, MIDI-note, and bundled-audio counts before exporting.
 - Generate a `.splicex` project using the built-in project layout, or optionally use a `.splicex` file saved by Splice Create as a template.
-- Export note clips as Standard MIDI files with tempo and meter.
+- Export note clips as Standard MIDI files with tempo, meter, MIDI CC, and pitch bend.
 - Copy audio assets embedded in the DAWproject archive.
+- Transfer track/master volume, pan, and automation lanes (Volume, Pan, Mute, device bypass, and VST3 / migrated VST2→VST3 plugin parameters) directly into `.splicex`.
+- Preserve muted tracks, muted clips, muted MIDI notes, and disabled automation lanes — including automatic extraction from a companion Studio One `.song` file when present beside the `.dawproject`.
 - Transfer embedded VST3 preset state when the plugin can be identified and the state format is supported.
 - Best-effort migration of VST2 state when a matching installed VST3 version is available.
 - Write a `manifest.json` and README with track/clip mapping, warnings, and limitations.
@@ -55,6 +57,8 @@ Optional arguments:
 
 - `--splicex-template "C:\path\to\CreateTemplate.splicex"` uses an existing Create project as a template. The template is only read; it is not modified.
 - `--no-splicex` exports MIDI, bundled audio, the manifest, and the mapping README without generating a `.splicex` project.
+- `--studio-one-song "C:\path\to\song.song"` explicitly specifies the companion Studio One `.song` file to extract track, clip, and MIDI-note mute states from (auto-detected beside the `.dawproject` by default).
+- `--no-studio-one-song` disables automatic companion `.song` detection.
 
 The output directory must be new. A failed export is reported rather than silently overwriting an existing package.
 
@@ -81,7 +85,8 @@ The exact files depend on the source song. MIDI is created for note tracks. Audi
 - VST2 migration is best-effort and requires an identifiable matching installed VST3 counterpart. It is not a general VST2-to-VST3 converter.
 - Multi-class VST3 bundles can be ambiguous. Secondary plugin classes may be skipped if Create cannot identify them unambiguously.
 - Some plugin states are known not to load in all tested Create/plugin combinations (including East West Play 6.1.9 in Create 0.5.41).
-- MIDI contains note events, not rendered instrument audio. Mixer routing, automation, audio warp markers, and other DAW-specific state are not converted.
+- MIDI contains note, CC, and pitch-bend events, not rendered instrument audio. Mixer routing (buses/sends), audio warp markers, and other DAW-specific state are not converted.
+- Studio One exports track and VST parameter automation into `.dawproject` directly, but omits instrument-track mutes, clip mutes, MIDI-note mutes, and disabled automation-lane flags. Keep the original `.song` file in the same folder as the `.dawproject` (or pass `--studio-one-song`) so the exporter can restore them into the `.splicex` project.
 - External media is not copied from arbitrary paths; only media bundled in the DAWproject archive is included.
 
 ## Tests

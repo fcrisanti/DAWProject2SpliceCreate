@@ -7,6 +7,7 @@ import copy
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1096,7 +1097,7 @@ def _clip_duration(clip: Any, tempo_bpm: float) -> float:
     if clip.duration_beats is not None and clip.duration_beats > 0:
         return clip.duration_beats
     note_end = max(
-        (start + duration for start, duration, _, _ in clip.notes),
+        (note[0] + note[1] for note in clip.notes),
         default=clip.start_beat + 1,
     )
     audio_end = max(
@@ -1118,18 +1119,21 @@ def _note_clip(
     if duration is None or duration <= 0:
         duration = _clip_duration(source_clip, 120.0)
     notes = []
-    for start, note_duration, pitch, velocity in source_clip.notes:
+    for note_tuple in source_clip.notes:
+        start, note_duration, pitch, velocity = note_tuple[:4]
+        note_muted = bool(note_tuple[4]) if len(note_tuple) > 4 else False
         relative_start = max(0.0, start - source_clip.start_beat)
-        notes.append(
-            {
-                "type": "note",
-                "channel": 0,
-                "key": pitch,
-                "time": round(relative_start, 6),
-                "duration": round(note_duration, 6),
-                "velocity": round(velocity / 127.0, 6),
-            }
-        )
+        note_entry: dict[str, Any] = {
+            "type": "note",
+            "channel": 0,
+            "key": pitch,
+            "time": round(relative_start, 6),
+            "duration": round(note_duration, 6),
+            "velocity": round(velocity / 127.0, 6),
+        }
+        if note_muted:
+            note_entry["enable"] = False
+        notes.append(note_entry)
     native_clip.update(
         {
             "type": "clip",
@@ -1142,7 +1146,7 @@ def _note_clip(
             "playStop": round(duration, 6),
             "loopStart": 0,
             "loopEnd": round(duration, 6),
-            "enable": True,
+            "enable": bool(getattr(source_clip, "enabled", True)),
             "time": round(source_clip.start_beat, 6),
             "duration": round(duration, 6),
             "content": {"type": "notes", "id": _new_id(), "notes": notes},
@@ -1211,7 +1215,7 @@ def _audio_clip(
             "playStop": round(duration_beats, 6),
             "loopStart": 0,
             "loopEnd": round(duration_beats, 6),
-            "enable": True,
+            "enable": bool(getattr(source_clip, "enabled", True)),
             "time": round(source_clip.start_beat, 6),
             "duration": round(duration_beats, 6),
             "pitchShift": {
@@ -1256,6 +1260,434 @@ def _audio_clip(
         }
     )
     return native_clip, duration_beats
+
+
+_VOLUME_AUTOMATION_SKEW = math.log(0.5) / math.log(60.0 / 72.0)
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _volume_point_to_splicex_norm(value: float, unit: str) -> float:
+    normalized_unit = unit.strip().lower()
+    if normalized_unit == "normalized":
+        return _clamp01(value)
+    if normalized_unit == "decibel":
+        db = max(-60.0, min(12.0, float(value)))
+    else:
+        # DAWproject default Volume unit is "linear" amplitude gain (1.0 = 0 dB)
+        db = (
+            max(-60.0, min(12.0, 20.0 * math.log10(value)))
+            if value > 1e-6
+            else -60.0
+        )
+    return _clamp01(((db + 60.0) / 72.0) ** _VOLUME_AUTOMATION_SKEW)
+
+
+def _pan_point_to_splicex_norm(value: float, unit: str) -> float:
+    if unit.strip().lower() == "linear":
+        return _clamp01((float(value) + 1.0) * 0.5)
+    return _clamp01(value)
+
+
+def _device_param_value_to_splicex_norm(
+    value: float, min_value: float, max_value: float, unit: str
+) -> float:
+    if unit.strip().lower() == "normalized" or max_value <= min_value:
+        return _clamp01(value)
+    return _clamp01((float(value) - min_value) / (max_value - min_value))
+
+
+def _apply_channel_mix(
+    channel: dict[str, Any],
+    volume_db: float | None,
+    pan: float | None,
+    muted: bool,
+) -> None:
+    if volume_db is not None:
+        vol_param = channel.get("volume")
+        if isinstance(vol_param, dict):
+            vol_param["value"] = round(max(-60.0, min(12.0, float(volume_db))), 4)
+        else:
+            channel["volume"] = {
+                "type": "realParameter",
+                "id": _new_id(),
+                "name": "Volume",
+                "value": round(max(-60.0, min(12.0, float(volume_db))), 4),
+                "min": -60,
+                "max": 12,
+                "unit": "decibel",
+            }
+    if pan is not None:
+        pan_param = channel.get("pan")
+        if isinstance(pan_param, dict):
+            pan_param["value"] = round(max(-1.0, min(1.0, float(pan))), 6)
+        else:
+            channel["pan"] = {
+                "type": "realParameter",
+                "id": _new_id(),
+                "name": "Pan",
+                "value": round(max(-1.0, min(1.0, float(pan))), 6),
+                "min": -1,
+                "max": 1,
+                "unit": "linear",
+            }
+    mute_param = channel.get("mute")
+    if isinstance(mute_param, dict):
+        mute_param["value"] = bool(muted)
+    else:
+        channel["mute"] = {
+            "type": "boolParameter",
+            "id": _new_id(),
+            "name": "Mute",
+            "value": bool(muted),
+        }
+
+
+def _convert_automation_value(lane: Any, raw_value: float) -> float:
+    kind = lane.target_kind
+    if kind == "volume":
+        return _volume_point_to_splicex_norm(raw_value, lane.unit)
+    if kind == "pan":
+        return _pan_point_to_splicex_norm(raw_value, lane.unit)
+    if kind == "device_param":
+        return _device_param_value_to_splicex_norm(
+            raw_value, lane.min_value, lane.max_value, lane.unit
+        )
+    return _clamp01(raw_value)
+
+
+def _serialize_automation_points(lane: Any) -> list[dict[str, Any]]:
+    raw_points = sorted(lane.points, key=lambda p: p.time_beat)
+    if not raw_points:
+        return []
+
+    if lane.is_bool:
+        bool_points: list[dict[str, Any]] = []
+        for pt in raw_points:
+            t = max(0.0, float(pt.time_beat))
+            bval = bool(pt.value >= 0.5)
+            if bool_points and abs(bool_points[-1]["time"] - t) <= 1e-6:
+                if bool_points[-1]["value"] == bval:
+                    continue
+                t = bool_points[-1]["time"] + 0.0001
+            bool_points.append(
+                {"time": round(t, 6), "value": bval, "type": "boolPoint"}
+            )
+        return bool_points
+
+    # Convert to normalized [0, 1] and expand hold segments into linear steps
+    expanded: list[tuple[float, float]] = []
+    for idx, pt in enumerate(raw_points):
+        t = max(0.0, float(pt.time_beat))
+        v = _convert_automation_value(lane, pt.value)
+        expanded.append((t, v))
+        if pt.interpolation == "hold" and idx + 1 < len(raw_points):
+            next_t = max(0.0, float(raw_points[idx + 1].time_beat))
+            next_v = _convert_automation_value(lane, raw_points[idx + 1].value)
+            if next_t > t + 0.0002 and abs(next_v - v) > 1e-7:
+                expanded.append((next_t - 0.0001, v))
+
+    # Resolve identical timestamps (vertical jumps) into strictly monotonic times
+    # matching Create's native (t - 0.0001, v1) -> (t, v2) representation.
+    monotonic: list[list[float]] = []
+    for t, v in expanded:
+        if not monotonic:
+            monotonic.append([t, v])
+            continue
+        prev_t, prev_v = monotonic[-1]
+        if t <= prev_t + 1e-6:
+            if abs(v - prev_v) <= 1e-7:
+                continue
+            prev_prev_t = monotonic[-2][0] if len(monotonic) >= 2 else -1.0
+            nudged_prev = prev_t - 0.0001
+            if nudged_prev >= 0.0 and nudged_prev > prev_prev_t + 1e-6:
+                monotonic[-1][0] = nudged_prev
+                monotonic.append([t, v])
+            else:
+                monotonic.append([prev_t + 0.0001, v])
+        else:
+            monotonic.append([t, v])
+
+    return [
+        {
+            "time": round(t, 6),
+            "value": round(v, 9),
+            "type": "realPoint",
+            "interpolation": "linear",
+        }
+        for t, v in monotonic
+    ]
+
+
+def _ensure_device_parameter(
+    native_device: dict[str, Any], lane: Any, fallback_norm: float
+) -> str:
+    param_id_str = str(lane.plugin_parameter_id)
+    params = native_device.setdefault("parameters", [])
+    if isinstance(params, list):
+        for existing in params:
+            if (
+                isinstance(existing, dict)
+                and existing.get("pluginParameterId") is not None
+                and str(existing.get("pluginParameterId")) == param_id_str
+                and isinstance(existing.get("id"), str)
+            ):
+                return existing["id"]
+
+    initial_norm = (
+        _convert_automation_value(lane, lane.initial_value)
+        if lane.initial_value is not None
+        else fallback_norm
+    )
+    param_uuid = _new_id()
+    if lane.is_bool:
+        entry: dict[str, Any] = {
+            "id": param_uuid,
+            "name": lane.parameter_name,
+            "pluginParameterId": param_id_str,
+            "type": "boolParameter",
+            "value": bool(initial_norm >= 0.5),
+        }
+    else:
+        entry = {
+            "id": param_uuid,
+            "name": lane.parameter_name,
+            "pluginParameterId": param_id_str,
+            "type": "realParameter",
+            "unit": "normalized",
+            "value": round(initial_norm, 9),
+            "min": 0,
+            "max": 1,
+        }
+    if isinstance(params, list):
+        params.append(entry)
+    auto_params = native_device.get("automatedParameters")
+    if isinstance(auto_params, list):
+        auto_params.append(copy.deepcopy(entry))
+    return param_uuid
+
+
+def _load_channel_devices(
+    source_devices: list[Any],
+    track_name: str,
+    channel: dict[str, Any],
+    template_devices: list[dict[str, Any]],
+    template_plugin_ids: dict[int, set[str]],
+    project: Any,
+) -> dict[int, tuple[dict[str, Any], Any, str | None]]:
+    loaded_by_index: dict[int, tuple[dict[str, Any], Any, str | None]] = {}
+    for device_index, source_device in enumerate(source_devices):
+        if source_device.plugin_type not in ("vst3", "vst2"):
+            continue
+        role = source_device.role.casefold()
+        if role not in ("instrument", "audiofx", "audioeffect", "effect"):
+            project.warnings.append(
+                f"{source_device.plugin_type.upper()} device {source_device.name!r} "
+                f"on track {track_name!r} has unsupported role "
+                f"{source_device.role!r} and was not loaded."
+            )
+            continue
+        if source_device.component_state is None:
+            if source_device.plugin_type == "vst3":
+                project.warnings.append(
+                    f"VST3 {source_device.role} {source_device.name!r} on track "
+                    f"{track_name!r} has no embedded preset state and was not loaded."
+                )
+            continue
+
+        if source_device.plugin_type == "vst2":
+            resolved, template_device = _resolve_vst2_counterpart(
+                source_device, template_devices, template_plugin_ids
+            )
+            if resolved.path is None or resolved.plugin_id is None:
+                if resolved.skip_reason is not None:
+                    project.warnings.append(
+                        f"VST2 plugin {source_device.name!r} on track "
+                        f"{track_name!r} was skipped because its VST3 "
+                        f"counterpart {resolved.skip_reason}."
+                    )
+                else:
+                    project.warnings.append(
+                        f"VST2 plugin {source_device.name!r} on track "
+                        f"{track_name!r} has no matching installed VST3 "
+                        "counterpart; its state is not transferred."
+                    )
+                continue
+            converted_component = _vst2_fxb_to_vst3_component(
+                source_device.component_state,
+                resolved.plugin_id,
+                template_device,
+            )
+            if converted_component is None:
+                project.warnings.append(
+                    f"VST2 plugin {source_device.name!r} on track "
+                    f"{track_name!r} uses a non-chunk FXB/FXP preset "
+                    f"format that could not be converted for VST3 "
+                    f"{resolved.name!r}."
+                )
+                continue
+            native_device = _new_vst3_device(
+                source_device,
+                template_device,
+                template_devices,
+                template_plugin_ids,
+                resolved.path,
+                canonical_name=resolved.name,
+                canonical_vendor=resolved.vendor,
+                vst3_plugin_id=resolved.plugin_id,
+            )
+            native_device["pluginState"] = _native_vst3_state_chunks(
+                converted_component, None
+            )
+            if isinstance(native_device.get("enabled"), dict):
+                native_device["enabled"]["value"] = source_device.enabled
+            channel["devices"].append(native_device)
+            loaded_by_index[device_index] = (
+                native_device,
+                source_device,
+                resolved.plugin_id,
+            )
+            project.warnings.append(
+                f"VST2 {source_device.role} {source_device.name!r} on track "
+                f"{track_name!r} was migrated to installed VST3 "
+                f"{native_device['deviceName']!r} (best-effort state transfer); "
+                "verify its preset in Create."
+            )
+            continue
+
+        template_device = _matching_template_device(
+            source_device, template_devices, template_plugin_ids
+        )
+        resolved = _resolve_vst3_plugin(source_device, template_device)
+        if resolved.path is None:
+            if resolved.skip_reason is not None:
+                project.warnings.append(
+                    f"VST3 {source_device.role} {source_device.name!r} on track "
+                    f"{track_name!r} was skipped because it "
+                    f"{resolved.skip_reason}."
+                )
+            else:
+                project.warnings.append(
+                    f"VST3 {source_device.role} {source_device.name!r} on track "
+                    f"{track_name!r} was not loaded because its installed "
+                    "plugin path could not be identified unambiguously."
+                )
+            continue
+        native_device = _new_vst3_device(
+            source_device,
+            template_device,
+            template_devices,
+            template_plugin_ids,
+            resolved.path,
+            canonical_name=resolved.name,
+            canonical_vendor=resolved.vendor,
+        )
+        native_device["pluginState"] = _native_vst3_state(source_device)
+        if isinstance(native_device.get("enabled"), dict):
+            native_device["enabled"]["value"] = source_device.enabled
+        channel["devices"].append(native_device)
+        loaded_by_index[device_index] = (
+            native_device,
+            source_device,
+            source_device.plugin_id.upper() if source_device.plugin_id else None,
+        )
+    return loaded_by_index
+
+
+def _build_track_automation_lanes(
+    track: dict[str, Any],
+    source_lanes: list[Any],
+    loaded_devices: dict[int, tuple[dict[str, Any], Any, str | None]],
+    project: Any,
+) -> list[dict[str, Any]]:
+    track_id = track["id"]
+    track_name = track.get("name", "")
+    channel = track["channel"]
+    built: list[dict[str, Any]] = []
+
+    for lane in source_lanes:
+        serialized_points = _serialize_automation_points(lane)
+        if not serialized_points:
+            continue
+        target_param_uuid: str | None = None
+        if lane.target_kind == "volume":
+            param = channel.get("volume")
+            if isinstance(param, dict) and isinstance(param.get("id"), str):
+                target_param_uuid = param["id"]
+        elif lane.target_kind == "pan":
+            param = channel.get("pan")
+            if isinstance(param, dict) and isinstance(param.get("id"), str):
+                target_param_uuid = param["id"]
+        elif lane.target_kind == "mute":
+            param = channel.get("mute")
+            if isinstance(param, dict) and isinstance(param.get("id"), str):
+                target_param_uuid = param["id"]
+        elif lane.target_kind in ("device_enabled", "device_param"):
+            loaded = (
+                loaded_devices.get(lane.device_index)
+                if lane.device_index is not None
+                else None
+            )
+            if loaded is None:
+                project.warnings.append(
+                    f"Automation for {lane.parameter_name!r} on skipped plugin "
+                    f"{lane.device_name or 'unknown'!r} (track {track_name!r}) "
+                    "was not exported."
+                )
+                continue
+            native_device, source_device, vst3_id = loaded
+            if lane.target_kind == "device_enabled":
+                en = native_device.get("enabled")
+                if isinstance(en, dict) and isinstance(en.get("id"), str):
+                    target_param_uuid = en["id"]
+            else:
+                if not lane.plugin_parameter_id:
+                    project.warnings.append(
+                        f"Automation for {lane.parameter_name!r} on plugin "
+                        f"{native_device.get('deviceName')!r} (track {track_name!r}) "
+                        "has no plugin parameter ID and was not exported."
+                    )
+                    continue
+                first_val = (
+                    1.0
+                    if serialized_points[0]["value"] is True
+                    else 0.0
+                    if serialized_points[0]["value"] is False
+                    else float(serialized_points[0]["value"])
+                )
+                target_param_uuid = _ensure_device_parameter(
+                    native_device, lane, first_val
+                )
+                if (
+                    source_device.plugin_type == "vst2"
+                    and vst3_id
+                    and vst3_id.startswith("ABCDEF019182FAEB")
+                ):
+                    project.warnings.append(
+                        f"VST2 automation for {lane.parameter_name!r} on migrated "
+                        f"JUCE VST3 {native_device.get('deviceName')!r} (track "
+                        f"{track_name!r}) uses best-effort parameter ID "
+                        f"{lane.plugin_parameter_id!r}; verify binding in Create."
+                    )
+
+        if target_param_uuid is None:
+            continue
+        built.append(
+            {
+                "type": "points",
+                "id": _new_id(),
+                "track": track_id,
+                "target": {
+                    "type": "automationTarget",
+                    "parameter": target_param_uuid,
+                },
+                "points": serialized_points,
+                "enabled": bool(lane.enabled),
+            }
+        )
+    return built
 
 
 def create_splicex(
@@ -1313,12 +1745,41 @@ def create_splicex(
     master["name"] = "Master"
     master["channel"]["devices"] = []
     master["channel"]["sends"] = []
+    _apply_channel_mix(
+        master["channel"],
+        getattr(project, "master_volume_db", None),
+        getattr(project, "master_pan", None),
+        bool(getattr(project, "master_muted", False)),
+    )
+    master_loaded_devices = _load_channel_devices(
+        getattr(project, "master_devices", []),
+        "Master",
+        master["channel"],
+        template_devices,
+        template_plugin_ids,
+        project,
+    )
     native_tracks = [master]
     arrangement_lanes: list[dict[str, Any]] = []
+    automation_lanes_to_append: list[dict[str, Any]] = []
+    selected_parameters_map: dict[str, str] = {}
     source_track_ids: list[str] = []
     file_entries: dict[str, dict[str, Any]] = {}
     native_asset_paths: dict[str, str] = {}
     end_beat = 16.0
+
+    master_points_lanes = _build_track_automation_lanes(
+        master,
+        getattr(project, "master_automation", []),
+        master_loaded_devices,
+        project,
+    )
+    automation_lanes_to_append.extend(master_points_lanes)
+    for pt_lane in master_points_lanes:
+        if pt_lane["points"]:
+            end_beat = max(end_beat, float(pt_lane["points"][-1]["time"]))
+        if pt_lane.get("enabled") and master_id not in selected_parameters_map:
+            selected_parameters_map[master_id] = pt_lane["target"]["parameter"]
 
     for source_track in project.tracks:
         kind = source_track.content_type.lower()
@@ -1350,111 +1811,34 @@ def create_splicex(
         track["channel"]["destination"] = master_id
         track["channel"]["devices"] = []
         track["channel"]["sends"] = []
-        for source_device in source_track.devices:
-            if source_device.plugin_type not in ("vst3", "vst2"):
-                continue
-            role = source_device.role.casefold()
-            if role not in ("instrument", "audiofx", "audioeffect", "effect"):
-                project.warnings.append(
-                    f"{source_device.plugin_type.upper()} device {source_device.name!r} "
-                    f"on track {source_track.name!r} has unsupported role "
-                    f"{source_device.role!r} and was not loaded."
-                )
-                continue
-            if source_device.component_state is None:
-                if source_device.plugin_type == "vst3":
-                    project.warnings.append(
-                        f"VST3 {source_device.role} {source_device.name!r} on track "
-                        f"{source_track.name!r} has no embedded preset state and was not loaded."
-                    )
-                continue
-
-            if source_device.plugin_type == "vst2":
-                resolved, template_device = _resolve_vst2_counterpart(
-                    source_device, template_devices, template_plugin_ids
-                )
-                if resolved.path is None or resolved.plugin_id is None:
-                    if resolved.skip_reason is not None:
-                        project.warnings.append(
-                            f"VST2 plugin {source_device.name!r} on track "
-                            f"{source_track.name!r} was skipped because its VST3 "
-                            f"counterpart {resolved.skip_reason}."
-                        )
-                    else:
-                        project.warnings.append(
-                            f"VST2 plugin {source_device.name!r} on track "
-                            f"{source_track.name!r} has no matching installed VST3 "
-                            "counterpart; its state is not transferred."
-                        )
-                    continue
-                converted_component = _vst2_fxb_to_vst3_component(
-                    source_device.component_state,
-                    resolved.plugin_id,
-                    template_device,
-                )
-                if converted_component is None:
-                    project.warnings.append(
-                        f"VST2 plugin {source_device.name!r} on track "
-                        f"{source_track.name!r} uses a non-chunk FXB/FXP preset "
-                        f"format that could not be converted for VST3 "
-                        f"{resolved.name!r}."
-                    )
-                    continue
-                native_device = _new_vst3_device(
-                    source_device,
-                    template_device,
-                    template_devices,
-                    template_plugin_ids,
-                    resolved.path,
-                    canonical_name=resolved.name,
-                    canonical_vendor=resolved.vendor,
-                    vst3_plugin_id=resolved.plugin_id,
-                )
-                native_device["pluginState"] = _native_vst3_state_chunks(
-                    converted_component, None
-                )
-                if isinstance(native_device.get("enabled"), dict):
-                    native_device["enabled"]["value"] = source_device.enabled
-                track["channel"]["devices"].append(native_device)
-                project.warnings.append(
-                    f"VST2 {source_device.role} {source_device.name!r} on track "
-                    f"{source_track.name!r} was migrated to installed VST3 "
-                    f"{native_device['deviceName']!r} (best-effort state transfer); "
-                    "verify its preset in Create."
-                )
-                continue
-
-            template_device = _matching_template_device(
-                source_device, template_devices, template_plugin_ids
-            )
-            resolved = _resolve_vst3_plugin(source_device, template_device)
-            if resolved.path is None:
-                if resolved.skip_reason is not None:
-                    project.warnings.append(
-                        f"VST3 {source_device.role} {source_device.name!r} on track "
-                        f"{source_track.name!r} was skipped because it "
-                        f"{resolved.skip_reason}."
-                    )
-                else:
-                    project.warnings.append(
-                        f"VST3 {source_device.role} {source_device.name!r} on track "
-                        f"{source_track.name!r} was not loaded because its installed "
-                        "plugin path could not be identified unambiguously."
-                    )
-                continue
-            native_device = _new_vst3_device(
-                source_device,
-                template_device,
-                template_devices,
-                template_plugin_ids,
-                resolved.path,
-                canonical_name=resolved.name,
-                canonical_vendor=resolved.vendor,
-            )
-            native_device["pluginState"] = _native_vst3_state(source_device)
-            if isinstance(native_device.get("enabled"), dict):
-                native_device["enabled"]["value"] = source_device.enabled
-            track["channel"]["devices"].append(native_device)
+        _apply_channel_mix(
+            track["channel"],
+            getattr(source_track, "volume_db", None),
+            getattr(source_track, "pan", None),
+            bool(getattr(source_track, "muted", False)),
+        )
+        loaded_devices = _load_channel_devices(
+            source_track.devices,
+            source_track.name,
+            track["channel"],
+            template_devices,
+            template_plugin_ids,
+            project,
+        )
+        track_points_lanes = _build_track_automation_lanes(
+            track,
+            getattr(source_track, "automation_lanes", []),
+            loaded_devices,
+            project,
+        )
+        automation_lanes_to_append.extend(track_points_lanes)
+        for pt_lane in track_points_lanes:
+            if pt_lane["points"]:
+                end_beat = max(end_beat, float(pt_lane["points"][-1]["time"]))
+            if track_id not in selected_parameters_map:
+                selected_parameters_map[track_id] = pt_lane["target"]["parameter"]
+            elif pt_lane.get("enabled"):
+                selected_parameters_map[track_id] = pt_lane["target"]["parameter"]
         if isinstance(track.get("metadata"), dict):
             track["metadata"]["inputMonitoring"] = False
         native_tracks.append(track)
@@ -1515,6 +1899,15 @@ def create_splicex(
                 "type": "clips",
                 "clips": native_clips,
             }
+        )
+
+    arrangement_lanes.extend(automation_lanes_to_append)
+    if isinstance(getattr(project, "automation_summary", None), dict):
+        project.automation_summary["splicex_automation_lanes"] = len(
+            automation_lanes_to_append
+        )
+        project.automation_summary["splicex_automation_points"] = sum(
+            len(l["points"]) for l in automation_lanes_to_append
         )
 
     scene = (
@@ -1597,6 +1990,14 @@ def create_splicex(
     for key, default in automation_defaults.items():
         value = automation_state.get(key, default)
         automation_state[key] = {} if isinstance(value, dict) else [] if isinstance(value, list) else default
+    if isinstance(automation_state.get("laneViewModels"), dict):
+        for pt_lane in automation_lanes_to_append:
+            automation_state["laneViewModels"][pt_lane["id"]] = {
+                "enabled": bool(pt_lane.get("enabled", True)),
+                "visible": True,
+            }
+    if isinstance(automation_state.get("selectedParameters"), dict):
+        automation_state["selectedParameters"].update(selected_parameters_map)
     root["automationState"] = automation_state
     presets = copy.deepcopy(root.get("presets", {}))
     device_presets = presets.get("devicePresets", {})
